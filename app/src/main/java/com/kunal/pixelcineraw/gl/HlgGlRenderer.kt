@@ -1,9 +1,11 @@
 package com.kunal.pixelcineraw.gl
 
+import android.content.Context
 import android.graphics.SurfaceTexture
 import android.opengl.*
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PerformanceHintManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -59,7 +61,7 @@ class TimestampIsoMap(private val capacity: Int = 32) {
     }
 }
 
-class HlgGlRenderer {
+class HlgGlRenderer(private val context: Context? = null) {
 
     companion object {
         private const val TAG = "HlgGlRenderer"
@@ -323,6 +325,8 @@ void main() {
     // GL Threading
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
+    private var performanceHintSession: PerformanceHintManager.Session? = null
+    private val invalidateAttachments = intArrayOf(GLES30.GL_DEPTH_ATTACHMENT, GLES30.GL_STENCIL_ATTACHMENT)
 
     // EGL State
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -412,6 +416,10 @@ void main() {
         private set
 
     @Volatile
+    var sensorOrientation: Int = 90
+        private set
+
+    @Volatile
     var isFalseColorEnabled: Boolean = false
         private set
 
@@ -431,8 +439,9 @@ void main() {
         displayRotation = rotation
     }
 
-    fun setFrontCamera(isFront: Boolean) {
+    fun setFrontCamera(isFront: Boolean, sensorOrientation: Int = if (isFront) 270 else 90) {
         isFrontCamera = isFront
+        this.sensorOrientation = sensorOrientation
     }
 
     fun setFalseColor(enabled: Boolean) {
@@ -524,20 +533,11 @@ void main() {
 
     private fun computePreviewMatrix(stMatrix: FloatArray, rotation: Int, isFront: Boolean): FloatArray {
         System.arraycopy(stMatrix, 0, previewMatrix, 0, 16)
-        val rotationDeg = if (isFront) {
-            when (rotation) {
-                Surface.ROTATION_90 -> 90f
-                Surface.ROTATION_270 -> -90f
-                Surface.ROTATION_180 -> 0f
-                else -> 180f // ROTATION_0 (portrait)
-            }
-        } else {
-            when (rotation) {
-                Surface.ROTATION_90 -> -90f
-                Surface.ROTATION_270 -> 90f
-                Surface.ROTATION_180 -> 180f
-                else -> 0f // ROTATION_0 (portrait)
-            }
+        val rotationDeg = when (rotation) {
+            Surface.ROTATION_90 -> -90f
+            Surface.ROTATION_270 -> 90f
+            Surface.ROTATION_180 -> 180f
+            else -> 0f // ROTATION_0 (portrait)
         }
         if (rotationDeg != 0f) {
             Matrix.translateM(previewMatrix, 0, 0.5f, 0.5f, 0.0f)
@@ -546,7 +546,7 @@ void main() {
         }
 
         if (isFront) {
-            // Horizontal mirror preview for selfie/front camera viewfinder
+            // Horizontal mirror preview for natural selfie/front camera viewfinder
             Matrix.translateM(previewMatrix, 0, 0.5f, 0.5f, 0.0f)
             Matrix.scaleM(previewMatrix, 0, -1.0f, 1.0f, 1.0f)
             Matrix.translateM(previewMatrix, 0, -0.5f, -0.5f, 0.0f)
@@ -557,27 +557,18 @@ void main() {
 
     private fun computeEncoderMatrix(stMatrix: FloatArray, rotation: Int, isFront: Boolean): FloatArray {
         System.arraycopy(stMatrix, 0, encoderMatrix, 0, 16)
-        val rotationDeg = if (isFront) {
-            when (rotation) {
-                Surface.ROTATION_90 -> 90f
-                Surface.ROTATION_270 -> -90f
-                Surface.ROTATION_180 -> 0f
-                else -> 180f
-            }
-        } else {
-            when (rotation) {
-                Surface.ROTATION_90 -> -90f
-                Surface.ROTATION_270 -> 90f
-                Surface.ROTATION_180 -> 180f
-                else -> 0f
-            }
+        val rotationDeg = when (rotation) {
+            Surface.ROTATION_90 -> -90f
+            Surface.ROTATION_270 -> 90f
+            Surface.ROTATION_180 -> 180f
+            else -> 0f
         }
         if (rotationDeg != 0f) {
             Matrix.translateM(encoderMatrix, 0, 0.5f, 0.5f, 0.0f)
             Matrix.rotateM(encoderMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
             Matrix.translateM(encoderMatrix, 0, -0.5f, -0.5f, 0.0f)
         }
-        // Recorded MP4 stays un-mirrored
+        // Recorded MP4 stays un-mirrored for natural video orientation and readable text
         return encoderMatrix
     }
 
@@ -656,8 +647,14 @@ void main() {
             glHandler?.post {
                 try {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && context != null) {
+                        val phm = context.getSystemService(Context.PERFORMANCE_HINT_SERVICE) as? PerformanceHintManager
+                        val targetDurationNs = 1_000_000_000L / maxOf(1, targetFps)
+                        performanceHintSession = phm?.createHintSession(intArrayOf(Process.myTid()), targetDurationNs)
+                        Log.i(TAG, "Initialized ADPF PerformanceHintSession for GL thread tid=${Process.myTid()}, targetDuration=${targetDurationNs}ns")
+                    }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to set THREAD_PRIORITY_URGENT_DISPLAY on GL thread", e)
+                    Log.w(TAG, "Failed to set THREAD_PRIORITY_URGENT_DISPLAY or ADPF hint session", e)
                 }
             }
         }
@@ -1003,6 +1000,14 @@ void main() {
      */
     fun setEncoderSurface(surface: Surface?, width: Int, height: Int, fps: Int = 60) {
         this.targetFps = fps
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            val targetNs = 1_000_000_000L / maxOf(1, fps)
+            try {
+                performanceHintSession?.updateTargetWorkDuration(targetNs)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to update ADPF target work duration", e)
+            }
+        }
         val handler = glHandler ?: return
         handler.post {
             try {
@@ -1139,6 +1144,8 @@ void main() {
             return
         }
 
+        val frameStartNs = System.nanoTime()
+
         try {
             // 1. MUST make EGL context current BEFORE calling updateTexImage()
             if (!EGL14.eglMakeCurrent(eglDisplay, pSurf, pSurf, eglContext)) {
@@ -1209,9 +1216,10 @@ void main() {
             )
             checkGlError("drawQuad preview")
 
-            // Real-time downsampled histogram & scene luma telemetry extraction (10 fps, 16x16 thumbnail ~0.02ms)
+            // Real-time downsampled histogram & scene luma telemetry extraction (throttled to 8Hz during 4K 60fps)
+            val histogramIntervalMs = if (targetFps >= 60 && streamWidth >= 3840) 125L else 100L
             val nowMs = SystemClock.uptimeMillis()
-            if (nowMs - lastHistogramSampleTimeMs >= 100L && onHistogramExtracted != null && w >= 16 && h >= 16) {
+            if (nowMs - lastHistogramSampleTimeMs >= histogramIntervalMs && onHistogramExtracted != null && w >= 16 && h >= 16) {
                 lastHistogramSampleTimeMs = nowMs
                 try {
                     histogramPixelBuffer.rewind()
@@ -1259,8 +1267,8 @@ void main() {
                 }
             }
 
-            // Viewfinder screen pass: call eglSwapBuffers immediately.
-            // NOTE: Do NOT call eglPresentationTimeANDROID on display windowSurface - SurfaceFlinger will pace it immediately!
+            // Viewfinder screen pass: invalidate depth/stencil tile memory on Mali-G715 before swap
+            GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, invalidateAttachments, 0)
             EGL14.eglSwapBuffers(eglDisplay, pSurf)
 
             // 4. Render to MediaCodec HEVC Encoder if recording (exact upright matrix matching viewfinder)
@@ -1313,8 +1321,14 @@ void main() {
 
                     val ptsNs = recordedFrameIndex * frameDurationNs
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eSurf, ptsNs)
+                    GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, invalidateAttachments, 0)
                     EGL14.eglSwapBuffers(eglDisplay, eSurf)
                 }
+            }
+
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                val actualWorkNs = System.nanoTime() - frameStartNs
+                performanceHintSession?.reportActualWorkDuration(actualWorkNs)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Error rendering GL frame", e)
@@ -1442,6 +1456,13 @@ void main() {
 
                 inputSurface?.release()
                 inputSurface = null
+
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    try {
+                        performanceHintSession?.close()
+                    } catch (_: Throwable) {}
+                    performanceHintSession = null
+                }
 
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)

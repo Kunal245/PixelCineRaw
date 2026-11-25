@@ -14,6 +14,7 @@ data class CinemaState(
     val zoomRatio: Float = 1.0f,
     val minZoomRatio: Float = 0.5f,
     val maxZoomRatio: Float = 8.0f,
+    val zoomPresets: List<Float> = listOf(0.5f, 1.0f, 2.0f, 5.0f),
     val isZoomSliderVisible: Boolean = false,
     val isTransitioningLens: Boolean = false,
     val transitionScale: Float = 1.0f,
@@ -47,6 +48,7 @@ data class CinemaState(
     val isTorchOn: Boolean = false,
     val torchLevel: Float = 1.0f,
     val targetFps: Int = 24, // 24, 30, 60
+    val supportedFpsList: List<Int> = listOf(24, 30, 60),
     val videoResolution: CustomResolution = CustomResolution.UHD_4K,
     val supportedResolutions: List<CustomResolution> = listOf(
         CustomResolution.UHD_4K,

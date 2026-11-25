@@ -68,12 +68,17 @@ object ZoomMath {
         return minZoom * (maxZoom / minZoom).pow(safeProgress)
     }
 
-    fun formatFocalLength(zoomRatio: Float): String {
+    fun formatFocalLength(zoomRatio: Float, isFrontCamera: Boolean = false): String {
         // Pixel 9a optical mapping:
-        // 0.5x = 13mm, 1x = 25mm, 2x = 50mm, 5x = 125mm, 8x = 200mm
-        val mm = when {
-            zoomRatio < 0.75f -> (13f * (zoomRatio / 0.5f)).roundToInt()
-            else -> (25f * zoomRatio).roundToInt()
+        // Front: 20mm ultra-wide selfie
+        // Rear: 0.5x = 13mm, 1x = 25mm, 2x = 50mm, 5x = 125mm, 8x = 200mm
+        val mm = if (isFrontCamera) {
+            (20f * zoomRatio).roundToInt()
+        } else {
+            when {
+                zoomRatio < 0.75f -> (13f * (zoomRatio / 0.5f)).roundToInt()
+                else -> (25f * zoomRatio).roundToInt()
+            }
         }
         return "${mm}mm"
     }
@@ -250,7 +255,7 @@ fun CinemaZoomHub(
                     .padding(horizontal = 9.dp, vertical = 3.dp)
             ) {
                 Text(
-                    text = String.format(Locale.US, "%.1fx · %s", currentZoom, ZoomMath.formatFocalLength(currentZoom)),
+                    text = String.format(Locale.US, "%.1fx · %s", currentZoom, ZoomMath.formatFocalLength(currentZoom, state.isFrontCamera)),
                     color = Color(0xFFFFD60A),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Black,
@@ -297,16 +302,11 @@ fun CinemaZoomHub(
                                 change.consume()
                                 if (!dragDispatched) {
                                     // Tap on preset badge
-                                    val quadrantWidth = totalWidth / 4f
-                                    val quadrantIndex = (downX / quadrantWidth).toInt().coerceIn(0, 3)
-                                    val targetPreset = when (quadrantIndex) {
-                                        0 -> 0.5f
-                                        1 -> 1.0f
-                                        2 -> 2.0f
-                                        3 -> 5.0f
-                                        else -> 1.0f
-                                    }
-                                    Log.d(TAG, "Tap preset: downX=$downX, quadrant=$quadrantIndex -> $targetPreset")
+                                    val count = maxOf(1, state.zoomPresets.size)
+                                    val segmentWidth = totalWidth / count.toFloat()
+                                    val segIndex = (downX / segmentWidth).toInt().coerceIn(0, count - 1)
+                                    val targetPreset = state.zoomPresets.getOrElse(segIndex) { 1.0f }
+                                    Log.d(TAG, "Tap preset: downX=$downX, seg=$segIndex -> $targetPreset")
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     animateToZoom(targetPreset)
                                 } else {
@@ -381,24 +381,15 @@ fun CinemaZoomHub(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val presets = listOf(
-                        0.5f to "0.5",
-                        1.0f to "1x",
-                        2.0f to "2",
-                        5.0f to "5"
-                    )
-                    val activeIndex = when {
-                        currentZoom < 0.75f -> 0
-                        currentZoom < 1.5f -> 1
-                        currentZoom < 3.5f -> 2
-                        else -> 3
-                    }
-                    presets.forEachIndexed { index, (presetVal, label) ->
+                    val presets = state.zoomPresets
+                    val activeIndex = presets.indices.minByOrNull { abs(presets[it] - currentZoom) } ?: 0
+                    presets.forEachIndexed { index, presetVal ->
                         val isSelected = (index == activeIndex)
+                        val baseLabel = if (presetVal == 1.0f) "1x" else if (presetVal % 1.0f == 0f) "${presetVal.toInt()}" else "$presetVal"
                         val displayLabel = if (isSelected && abs(currentZoom - presetVal) > 0.15f) {
                             String.format(Locale.US, "%.1f", currentZoom)
                         } else {
-                            label
+                            baseLabel
                         }
 
                         Box(

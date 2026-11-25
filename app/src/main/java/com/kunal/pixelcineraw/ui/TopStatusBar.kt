@@ -386,8 +386,15 @@ internal fun FormatPopoverContent(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 1. Resolution: 4K | 2.5K | 1080p
-        val resTiers = listOf("4K", "2.5K", "1080p")
+        // 1. Resolution: 4K | 2.5K | 1080p (filtered by sensor capabilities)
+        val has4K = state.supportedResolutions.any { it.width >= 3800 || it.height >= 2160 }
+        val has25K = state.supportedResolutions.any { it.width in 2400..3200 || it.height in 1400..1800 }
+        val has1080p = state.supportedResolutions.any { it.width in 1800..2048 || it.height in 1000..1200 }
+        val resTiers = buildList {
+            if (has4K) add("4K")
+            if (has25K) add("2.5K")
+            if (has1080p || isEmpty()) add("1080p")
+        }
         val selectedResIdx = resTiers.indexOf(currentTier).coerceAtLeast(0)
         PopoverSegmentedRow(
             title = "RESOLUTION",
@@ -402,12 +409,13 @@ internal fun FormatPopoverContent(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 2. Frame Rate (FPS): 24 fps | 30 fps | 60 fps
-        val fpsOptions = listOf(24, 30, 60)
+        // 2. Frame Rate (FPS): dynamically filtered by sensor capabilities
+        val fpsOptions = if (state.supportedFpsList.isNotEmpty()) state.supportedFpsList else listOf(24, 30, 60)
+        val fpsLabels = fpsOptions.map { "$it fps" }
         val selectedFpsIdx = fpsOptions.indexOf(state.targetFps).let { if (it >= 0) it else 0 }
         PopoverSegmentedRow(
             title = "FRAME RATE (FPS)",
-            items = listOf("24 fps", "30 fps", "60 fps"),
+            items = fpsLabels,
             selectedIndex = selectedFpsIdx,
             onItemSelected = { idx ->
                 onFpsSelected(fpsOptions[idx])

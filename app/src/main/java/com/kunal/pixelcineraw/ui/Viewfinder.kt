@@ -51,6 +51,17 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
+ * Caches and caps viewfinder SurfaceView buffer dimensions at screen resolution (<= 1080p).
+ * Prevents redundant GPU fragment shading load during 4K recording without affecting 4K MediaCodec encoder.
+ */
+private fun computeCappedBufferSize(w: Int, h: Int): Pair<Int, Int> {
+    val maxDim = maxOf(w, h)
+    val minDim = minOf(w, h)
+    val scale = minOf(1.0f, minOf(1920f / maxOf(1, maxDim), 1080f / maxOf(1, minDim)))
+    return Pair((w * scale).roundToInt(), (h * scale).roundToInt())
+}
+
+/**
  * Cinema Viewfinder powered by Google's official AutoFitSurfaceView pattern.
  *
  * Guarantees zero distortion across all video resolutions and aspect ratios (16:9, 4:3 Open Gate,
@@ -82,9 +93,10 @@ fun Viewfinder(
         val vRes = state.videoResolution
         val w = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
         val h = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
+        val (bufW, bufH) = computeCappedBufferSize(w, h)
         surfaceViewRef?.let { sv ->
             sv.setAspectRatio(w, h)
-            sv.holder.setFixedSize(w, h)
+            sv.holder.setFixedSize(bufW, bufH)
         }
     }
 
@@ -138,8 +150,9 @@ fun Viewfinder(
                         surfaceViewRef = this
                         val curW = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
                         val curH = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
+                        val (bufW, bufH) = computeCappedBufferSize(curW, curH)
                         setAspectRatio(curW, curH)
-                        holder.setFixedSize(curW, curH)
+                        holder.setFixedSize(bufW, bufH)
                         setHdrMode(state.colorProfile)
 
                         holder.addCallback(object : SurfaceHolder.Callback {
@@ -159,7 +172,9 @@ fun Viewfinder(
                                         viewModel.state.value.orientationLockMode == com.kunal.pixelcineraw.camera.OrientationLockMode.LOCK_PORTRAIT
                                 val cW = if (isPort) minOf(curRes.width, curRes.height) else maxOf(curRes.width, curRes.height)
                                 val cH = if (isPort) maxOf(curRes.width, curRes.height) else minOf(curRes.width, curRes.height)
+                                val (bW, bH) = computeCappedBufferSize(cW, cH)
                                 setAspectRatio(cW, cH)
+                                holder.setFixedSize(bW, bH)
                                 setHdrMode(state.colorProfile)
                                 display?.rotation?.let { viewModel.cameraController.setDisplayRotation(it) }
                             }
@@ -174,8 +189,9 @@ fun Viewfinder(
                     surfaceViewRef = view
                     val curW = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
                     val curH = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
+                    val (bufW, bufH) = computeCappedBufferSize(curW, curH)
                     view.setAspectRatio(curW, curH)
-                    view.holder.setFixedSize(curW, curH)
+                    view.holder.setFixedSize(bufW, bufH)
                     view.applyColorProfileSurfaceState(state.colorProfile)
                     view.display?.rotation?.let { viewModel.cameraController.setDisplayRotation(it) }
                 }

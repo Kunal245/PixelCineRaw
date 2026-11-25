@@ -542,7 +542,7 @@ class Camera2Controller(
 
             val streamSize = optimalStreamSize
             val vRes = _state.value.videoResolution
-            val renderer = hlgGlRenderer ?: HlgGlRenderer().also {
+            val renderer = hlgGlRenderer ?: HlgGlRenderer(context).also {
                 it.onFirstEncoderFrame = onFirstEncoderFrame
                 it.onHistogramExtracted = { data ->
                     updateHistogramData(data)
@@ -2288,40 +2288,82 @@ class Camera2Controller(
         }
 
         val isCurrentlyFront = _state.value.isFrontCamera
-        if (isCurrentlyFront) {
-            // Switch to Back Camera
-            val targetSpec = mainCameraSpec ?: _probedSensors.firstOrNull { it.lensFacing == CameraCharacteristics.LENS_FACING_BACK } ?: return
-            _state.update {
-                it.copy(
-                    isFrontCamera = false,
-                    selectedLens = LensSelection.WIDE_1X,
-                    availableLenses = listOf(LensSelection.ULTRAWIDE, LensSelection.WIDE_1X, LensSelection.CROP_2X),
-                    currentSensorSpec = targetSpec,
-                    zoomRatio = 1.0f,
-                    focusMode = FocusMode.AUTO_CONTINUOUS,
-                    isTorchOn = false
-                )
-            }
-            hlgGlRenderer?.setFrontCamera(false)
-            openCamera(targetSpec.cameraId)
+        val targetSpec = if (isCurrentlyFront) {
+            mainCameraSpec ?: _probedSensors.firstOrNull { it.lensFacing == CameraCharacteristics.LENS_FACING_BACK }
         } else {
-            // Switch to Front Camera
-            val targetSpec = frontCameraSpec ?: _probedSensors.firstOrNull { it.lensFacing == CameraCharacteristics.LENS_FACING_FRONT } ?: return
-            _state.update {
-                it.copy(
-                    isFrontCamera = true,
-                    selectedLens = LensSelection.FRONT,
-                    availableLenses = listOf(LensSelection.FRONT),
-                    currentSensorSpec = targetSpec,
-                    zoomRatio = 1.0f,
-                    focusMode = FocusMode.AUTO_CONTINUOUS,
-                    isTorchOn = false,
-                    isAeAfLocked = false
-                )
-            }
-            hlgGlRenderer?.setFrontCamera(true)
-            openCamera(targetSpec.cameraId)
+            frontCameraSpec ?: _probedSensors.firstOrNull { it.lensFacing == CameraCharacteristics.LENS_FACING_FRONT }
+        } ?: return
+
+        val chars = try {
+            cameraManager.getCameraCharacteristics(targetSpec.cameraId)
+        } catch (e: Exception) {
+            null
         }
+
+        // 1. Probed resolutions for target camera
+        val sensorResolutions = mutableListOf<CustomResolution>()
+        val allSizes: List<Size> = (targetSpec.videoSizes + targetSpec.previewSizes)
+            .filter { it.width >= 640 && it.height >= 480 }
+            .distinctBy { "${it.width}x${it.height}" }
+            .sortedWith(compareByDescending<Size> { it.width * it.height }.thenByDescending { it.width })
+        for (size in allSizes) {
+            sensorResolutions.add(CustomResolution.fromSize(size.width, size.height))
+        }
+        if (sensorResolutions.isEmpty()) {
+            sensorResolutions.add(CustomResolution.FHD_1080P)
+        }
+
+        // Check if current videoResolution is supported, else fallback to highest supported
+        val currentRes = _state.value.videoResolution
+        val matchedRes = sensorResolutions.find { it.width == currentRes.width && it.height == currentRes.height }
+            ?: sensorResolutions.firstOrNull { it.width == 3840 && it.height == 2160 }
+            ?: sensorResolutions.firstOrNull { it.width == 1920 && it.height == 1080 }
+            ?: sensorResolutions.first()
+
+        // 2. Probed FPS ranges
+        val availableFpsRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+        val maxFps = availableFpsRanges.maxOfOrNull { it.upper } ?: 60
+        val supportedFps = listOf(24, 30, 60).filter { it <= maxFps }
+        val fallbackFps = if (_state.value.targetFps in supportedFps) _state.value.targetFps else (supportedFps.maxOrNull() ?: 30)
+
+        // 3. Zoom ranges & Presets
+        val minZoom: Float
+        val maxZoom: Float
+        val presets: List<Float>
+        if (isCurrentlyFront) {
+            // Switching to back camera
+            minZoom = targetSpec.zoomRatioRange.lower.coerceAtMost(0.5f)
+            maxZoom = targetSpec.zoomRatioRange.upper.coerceAtLeast(8.0f)
+            presets = listOf(0.5f, 1.0f, 2.0f, 5.0f)
+        } else {
+            // Switching to front camera
+            minZoom = 1.0f
+            maxZoom = targetSpec.zoomRatioRange.upper.coerceAtLeast(1.0f)
+            presets = listOf(1.0f, 1.2f, 1.5f, 2.0f).filter { it <= maxZoom }
+        }
+
+        _state.update {
+            it.copy(
+                isFrontCamera = !isCurrentlyFront,
+                selectedLens = if (isCurrentlyFront) LensSelection.WIDE_1X else LensSelection.FRONT,
+                availableLenses = if (isCurrentlyFront) listOf(LensSelection.ULTRAWIDE, LensSelection.WIDE_1X, LensSelection.CROP_2X) else listOf(LensSelection.FRONT),
+                currentSensorSpec = targetSpec,
+                zoomRatio = 1.0f,
+                minZoomRatio = minZoom,
+                maxZoomRatio = maxZoom,
+                zoomPresets = presets,
+                supportedResolutions = sensorResolutions,
+                videoResolution = matchedRes,
+                supportedFpsList = if (supportedFps.isNotEmpty()) supportedFps else listOf(24, 30, 60),
+                targetFps = fallbackFps,
+                focusMode = FocusMode.AUTO_CONTINUOUS,
+                isTorchOn = false,
+                isAeAfLocked = false
+            )
+        }
+
+        hlgGlRenderer?.setFrontCamera(!isCurrentlyFront, targetSpec.sensorOrientation)
+        openCamera(targetSpec.cameraId)
     }
 
     // --- Pro Cinema Suite Controls ---

@@ -6,7 +6,7 @@
 *Built with Kotlin, Jetpack Compose, Camera2 API, and OpenGL ES 3.0.*
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release: v1.4.0](https://img.shields.io/badge/Release-v1.4.0%20(Stable)-brightgreen.svg)](https://github.com/kunalnimje/PixelCineRaw/releases/tag/v1.4.0)
+[![Release: v1.5.0](https://img.shields.io/badge/Release-v1.5.0%20(Stable)-brightgreen.svg)](https://github.com/kunalnimje/PixelCineRaw/releases/tag/v1.5.0)
 [![Platform](https://img.shields.io/badge/Platform-Android%2014+-green.svg)](https://developer.android.com)
 [![Hardware Tuned](https://img.shields.io/badge/Tuned%20For-Google%20Pixel%209a%20(Tensor%20G4)-orange.svg)](https://store.google.com)
 [![HDR Pipeline](https://img.shields.io/badge/Color-HLG10%20%7C%20HDR10%2B-purple.svg)]()
@@ -25,6 +25,19 @@ Unlike stock camera apps that apply heavy spatial noise reduction, aggressive ed
 ---
 
 ## ✨ Key Features
+
+### ⚡ Zero-Drop 4K 60fps Pipeline & ADPF Optimization (v1.5.0)
+- **Capped Viewfinder Surface Buffer at Screen Resolution (`<= 1080p`):** The `MediaCodec` `encoderSurface` records at 100% full native `3840x2160` (4K UHD) while the `AutoFitSurfaceView` buffer (`holder.setFixedSize`) is dynamically capped at the phone screen's native resolution (`<= 1920x1080` in 16:9 or `<= 1440x1080` in 4:3 Open Gate). This cuts redundant screen fragment shading by 75% on the display surface during 4K recording, guaranteeing rock-solid $16.6\,\text{ms}$ frame budgets with zero video recording compression loss.
+- **Mali-G715 Tile Memory Invalidation:** Calls `GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, intArrayOf(GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT), 0)` directly before `EGL14.eglSwapBuffers` on both preview and encoder surfaces, eliminating depth/stencil tile buffer RAM writeback traffic on the Mali-G715 GPU.
+- **Tensor G4 ADPF Clock Lock (`PerformanceHintManager`):** Integrates Android's Application Dynamic Performance Framework on the dedicated OpenGL thread (`PixelCineHlgGl`, `tid = Process.myTid()`). Reports continuous frame duration metrics (`reportActualWorkDuration`) to the Android kernel CPU/GPU frequency governors, locking operating frequencies without thermal throttling or frame drops during extended 4K 60fps takes.
+- **Throttled Histogram Telemetry:** Automatically throttles RGB/luma histogram readbacks (`glReadPixels`) from 10Hz to 8Hz ($125\,\text{ms}$) during 4K 60fps recording, preventing GPU bus contention while maintaining responsive telemetry.
+
+### 🤳 Complete Front Camera Orientation & Dynamic Zoom Engine (v1.5.0)
+- **Fixed Upright Orientation:** Resolves the 180° upside-down inversion bug by applying standard sensor rotation (`ROTATION_0 -> 0f`, `ROTATION_90 -> -90f`, `ROTATION_270 -> 90f`, `ROTATION_180 -> 180f`) across all orientations.
+- **Natural Viewfinder Mirroring:** Mirrors texture coordinates horizontally (`-1.0f, 1.0f`) strictly on the viewfinder preview pass for an intuitive selfie experience, while keeping the encoder pass un-mirrored so recorded videos preserve readable text, logos, and environmental signs.
+- **Dynamic Zoom Hub & Presets:** Dynamically queries `CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE` and clamps zoom ranges between `1.0f` and `maxZoom` (`2.0f` on Pixel 9a), resetting `zoomRatio = 1.0f` on flip. Zoom pills seamlessly adapt from rear quadrant stops (`[0.5, 1x, 2, 5]`) to front sensor presets (`[1x, 1.2, 1.5, 2]`), with focal length readouts calibrated to 20mm ultra-wide selfie optics.
+- **Dynamic Format, Resolution, & FPS Menus:** Popovers automatically filter to resolutions and frame rates supported by the active sensor (e.g. 4K, 2.5K, 1080p and 24, 30, 60 fps).
+- **Intelligent Hardware Safeguards:** Automatically disables the hardware torch toggle on front camera since front sensors lack physical flash LEDs.
 
 ### 📱 Dual Adaptive UIs
 - **Landscape Cinema Rig HUD:** Comprehensive broadcast-grade cinema HUD featuring top status telemetry, dual-side exposure/lens/WB/focus rotary controls, live waveform/histogram overlays, and anamorphic frame lines.
