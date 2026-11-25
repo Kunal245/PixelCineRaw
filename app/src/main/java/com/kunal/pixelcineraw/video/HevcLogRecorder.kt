@@ -198,14 +198,15 @@ class HevcLogRecorder(
         isHlgRecording = isHdr
         val targetMime = if (isHdr) MediaFormat.MIMETYPE_VIDEO_HEVC else codec.mimeType
 
-        val isAllIntra = intraFrameMode == IntraFrameMode.ALL_INTRA
         // Default GOP: 180 Mbps for 4K (>= 2160p) and 120 Mbps for 1080p/2.5K
         // Keyframe interval = 1s, Realtime priority = 0, eliminating 8x8 macroblock sky noise
         val is4k = width >= 3840 || height >= 2160 || maxOf(width, height) >= 3800
-        val defaultBitrate = if (is4k) 180_000_000 else 120_000_000
-        val targetBitrate = if (bitrateMbps > 0) {
+        val is4k60 = is4k && fps >= 60
+        val effectiveAllIntra = if (is4k60) false else (intraFrameMode == IntraFrameMode.ALL_INTRA)
+        val defaultBitrate = if (is4k60) 150_000_000 else if (is4k) 180_000_000 else 120_000_000
+        val targetBitrate = if (bitrateMbps > 0 && !is4k60) {
             val bps = bitrateMbps * 1_000_000
-            if (isAllIntra) {
+            if (effectiveAllIntra) {
                 bps.coerceIn(80_000_000, 280_000_000)
             } else {
                 bps.coerceIn(40_000_000, 220_000_000)
@@ -214,7 +215,7 @@ class HevcLogRecorder(
             defaultBitrate
         }
 
-        val iFrameInterval = if (isAllIntra) 0 else 1
+        val iFrameInterval = if (effectiveAllIntra) 0 else 1
         val is422 = probeHasMain42210()
         val defaultProfile = if (is422) {
             HEVC_PROFILE_MAIN_422_10
@@ -224,7 +225,9 @@ class HevcLogRecorder(
             MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
         }
 
-        val bitrateAttempts = if (isAllIntra) {
+        val bitrateAttempts = if (is4k60) {
+            listOf(150_000_000, 140_000_000, 120_000_000)
+        } else if (effectiveAllIntra) {
             listOf(targetBitrate, 180_000_000, 140_000_000, 120_000_000)
         } else {
             listOf(targetBitrate, defaultBitrate, 140_000_000, 120_000_000, 100_000_000)
@@ -232,6 +235,8 @@ class HevcLogRecorder(
 
         var configured = false
         var lastEx: Exception? = null
+
+        val effectiveIntraMode = if (is4k60) IntraFrameMode.GOP_LONG else intraFrameMode
 
         for (b in bitrateAttempts) {
             val profilesToTry = if (is422) {
@@ -243,7 +248,7 @@ class HevcLogRecorder(
             for (prof in profilesToTry) {
                 try {
                     val videoFormat = createVideoFormat(
-                        targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode
+                        targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, effectiveIntraMode
                     )
                     val encoder = MediaCodec.createEncoderByType(targetMime)
 
