@@ -6,7 +6,7 @@
 *Built with Kotlin, Jetpack Compose, Camera2 API, and OpenGL ES 3.0.*
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release: v1.5.2](https://img.shields.io/badge/Release-v1.5.2%20(Stable)-brightgreen.svg)](https://github.com/kunalnimje/PixelCineRaw/releases/tag/v1.5.2)
+[![Release: v1.5.3](https://img.shields.io/badge/Release-v1.5.3%20(Stable)-brightgreen.svg)](https://github.com/kunalnimje/PixelCineRaw/releases/tag/v1.5.3)
 [![Platform](https://img.shields.io/badge/Platform-Android%2014+-green.svg)](https://developer.android.com)
 [![Hardware Tuned](https://img.shields.io/badge/Tuned%20For-Google%20Pixel%209a%20(Tensor%20G4)-orange.svg)](https://store.google.com)
 [![HDR Pipeline](https://img.shields.io/badge/Color-HLG10%20%7C%20HDR10%2B-purple.svg)]()
@@ -25,6 +25,12 @@ Unlike stock camera apps that apply heavy spatial noise reduction, aggressive ed
 ---
 
 ## ✨ Key Features
+
+### ⚡ Thermal Endurance, Zero-GC Hot Loops, & 30fps/60fps Split (v1.5.3)
+- **30fps Viewfinder / 60fps Recording Split:** When recording at $\ge 60\,\text{fps}$, the hardware encoder receives full $100\%$ 60fps frames, while the OLED viewfinder preview renders on alternate frames (`frameCount % 2 == 0`). This cuts display GPU fragment shading and SurfaceFlinger vsync compositing by $\sim 50\%$, keeping Tensor G4 cool during long takes.
+- **Zero-Allocation PCM Pool:** Replaces per-frame array allocations with a pre-allocated circular pool of 16 reusable `PcmChunk` buffers, eliminating GC pressure and pauses during long recording sessions.
+- **1Hz Recomposition Throttling:** Throttles UI telemetry duration and byte counters to strictly 1Hz (once per second) and audio VU bars to 15Hz, stopping Compose from executing hundreds of redundant recompositions per second.
+- **Contiguous Storage Pre-Allocation (`posix_fallocate`):** Pre-allocates 512MB contiguous UFS storage blocks on take start and truncates to the exact ISO-BMFF byte boundary on stop via `Os.ftruncate`, preventing mid-take filesystem allocation stalls.
 
 ### ⚡ Restored 0-Drop 2.5K/4K 60fps Smooth Render Pipeline (v1.5.2)
 - **Eliminated Buffer Scaling Jitter:** Removed `holder.setFixedSize` calls on `SurfaceView`, letting the Android window manager allocate display buffers naturally from layout bounds without SurfaceFlinger scaling and reallocation overhead during Compose recomposition.

@@ -2201,6 +2201,13 @@ class Camera2Controller(
     }
 
     fun updateRecordingMetrics(seconds: Long, bytes: Long, droppedFrames: Int) {
+        val current = _state.value
+        if (current.recordingTimeSeconds == seconds &&
+            current.droppedFramesCount == droppedFrames &&
+            Math.abs(current.recordedBytes - bytes) < 1_000_000L
+        ) {
+            return
+        }
         _state.update {
             it.copy(
                 recordingTimeSeconds = seconds,
@@ -2211,6 +2218,7 @@ class Camera2Controller(
     }
 
     fun updateHistogramData(data: HistogramData) {
+        if (_state.value.isRecording) return
         // Calculate scene luminance and highlight clipping from lumaBins
         var totalWeight = 0f
         var weightedLuma = 0f

@@ -43,6 +43,7 @@ class RawDngRecorder(
 
     private var workerThread: Thread? = null
     private var sessionFolderName: String = ""
+    private var lastReportedSecs: Long = -1L
 
     var onMetricsUpdate: ((seconds: Long, bytes: Long, droppedFrames: Int) -> Unit)? = null
 
@@ -106,7 +107,10 @@ class RawDngRecorder(
                 }
 
                 val elapsedSecs = (System.currentTimeMillis() - startTimeMs) / 1000
-                onMetricsUpdate?.invoke(elapsedSecs, totalBytesSaved, droppedCounter.get())
+                if (elapsedSecs != lastReportedSecs) {
+                    lastReportedSecs = elapsedSecs
+                    onMetricsUpdate?.invoke(elapsedSecs, totalBytesSaved, droppedCounter.get())
+                }
             }
         }, "PixelCineRawDngWorker").apply {
             start()

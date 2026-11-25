@@ -10,6 +10,8 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.provider.MediaStore
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import android.view.Surface
 import com.kunal.pixelcineraw.audio.AudioEngine
@@ -18,6 +20,7 @@ import com.kunal.pixelcineraw.camera.CustomResolution
 import com.kunal.pixelcineraw.camera.IntraFrameMode
 import com.kunal.pixelcineraw.camera.VideoCodec
 import java.io.BufferedOutputStream
+import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -96,8 +99,14 @@ class HevcLogRecorder(
     private val pendingVideoSamples = mutableListOf<PendingSample>()
     private val pendingAudioSamples = mutableListOf<PendingSample>()
 
-    private val audioQueue = ConcurrentLinkedQueue<ByteArray>()
+    // Zero-allocation PCM audio chunk pool
+    private class PcmChunk(val data: ByteArray, var size: Int)
+    private val pcmPool = ConcurrentLinkedQueue<PcmChunk>().apply {
+        repeat(16) { add(PcmChunk(ByteArray(8192), 0)) }
+    }
+    private val audioQueue = ConcurrentLinkedQueue<PcmChunk>()
     private val availableAudioInputBuffers = ConcurrentLinkedQueue<Int>()
+    private var lastReportedSecs: Long = -1L
 
     private var firstVideoPtsUs = -1L
     private var lastVideoPtsUs = -1L
@@ -181,13 +190,17 @@ class HevcLogRecorder(
             pendingVideoSamples.clear()
             pendingAudioSamples.clear()
         }
-        audioQueue.clear()
+        while (true) {
+            val chunk = audioQueue.poll() ?: break
+            pcmPool.offer(chunk)
+        }
         availableAudioInputBuffers.clear()
         this.targetFps = fps
         this.recordingStartNs = -1L
         this.hasReceivedFirstVideoFrame = false
         this.videoFrameCount = 0L
         this.videoMuxedFrameCount = 0L
+        this.lastReportedSecs = -1L
 
         val width = if (isPortrait) minOf(resolution.width, resolution.height) else maxOf(resolution.width, resolution.height)
         val height = if (isPortrait) maxOf(resolution.width, resolution.height) else minOf(resolution.width, resolution.height)
@@ -335,11 +348,16 @@ class HevcLogRecorder(
                             }
                         }
 
-                        if (videoFrameCount++ % 60 == 0L) {
+                        if (videoFrameCount++ % 300 == 0L) {
                             Log.d(TAG, "Muxer video frame #$videoFrameCount: PTS=${monotonicPts / 1000}ms, delta=${deltaUs / 1000f}ms (target=${1000f / targetFps}ms)")
                         }
 
-                        onMetricsUpdate?.invoke(lastVideoPtsUs / 1_000_000L, totalBytesWritten, 0)
+                        // Throttle metrics update to strictly once per second (1Hz) to eliminate Compose recomposition churn
+                        val currentSecs = lastVideoPtsUs / 1_000_000L
+                        if (currentSecs != lastReportedSecs) {
+                            lastReportedSecs = currentSecs
+                            onMetricsUpdate?.invoke(currentSecs, totalBytesWritten, 0)
+                        }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Error handling video output buffer", e)
@@ -384,11 +402,12 @@ class HevcLogRecorder(
                     if (chunk != null) {
                         val inputBuffer = codec.getInputBuffer(index)
                         inputBuffer?.clear()
-                        inputBuffer?.put(chunk)
+                        inputBuffer?.put(chunk.data, 0, chunk.size)
                         val totalSamplesWritten = totalAudioBytesFed / 4L
                         val ptsUs = (totalSamplesWritten * 1_000_000L) / 48_000L
                         totalAudioBytesFed += chunk.size
                         codec.queueInputBuffer(index, 0, chunk.size, ptsUs, 0)
+                        pcmPool.offer(chunk)
                     } else {
                         availableAudioInputBuffers.offer(index)
                     }
@@ -535,6 +554,14 @@ class HevcLogRecorder(
             ?: throw IllegalStateException("Failed to open file descriptor for $uri")
         fileDescriptor = pfd
 
+        // Pre-allocate 512MB contiguous storage to eliminate UFS mid-take allocation stalls
+        try {
+            Os.posix_fallocate(pfd.fileDescriptor, 0L, 512L * 1024 * 1024)
+            Log.i(TAG, "Pre-allocated 512MB contiguous MP4 storage via posix_fallocate")
+        } catch (e: Throwable) {
+            Log.w(TAG, "posix_fallocate not supported or failed on filesystem: ${e.message}")
+        }
+
         mediaMuxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
             setOrientationHint(0)
         }
@@ -580,19 +607,24 @@ class HevcLogRecorder(
         // Connect audio engine callback to feed PCM data to audio encoder and WAV sidecar
         audioEngine.onPcmDataAvailable = { buffer, bytesRead, _ ->
             if (isRecording.get() && hasReceivedFirstVideoFrame) {
-                val chunk = buffer.copyOf(bytesRead)
-                if (shouldRecordWavSidecar) {
-                    wavIoHandler?.post {
-                        try {
-                            bufferedWavOutputStream?.write(chunk)
-                            wavBytesWritten += chunk.size
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Error writing PCM to WAV sidecar", e)
-                        }
-                    }
-                }
                 val handler = encoderHandler
                 if (handler != null) {
+                    val chunk = pcmPool.poll() ?: PcmChunk(ByteArray(8192), 0)
+                    val copyLen = minOf(bytesRead, chunk.data.size)
+                    System.arraycopy(buffer, 0, chunk.data, 0, copyLen)
+                    chunk.size = copyLen
+
+                    if (shouldRecordWavSidecar) {
+                        wavIoHandler?.post {
+                            try {
+                                bufferedWavOutputStream?.write(chunk.data, 0, chunk.size)
+                                wavBytesWritten += chunk.size
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Error writing PCM to WAV sidecar", e)
+                            }
+                        }
+                    }
+
                     handler.post {
                         if (isRecording.get()) {
                             val encoder = audioEncoder
@@ -605,14 +637,18 @@ class HevcLogRecorder(
                                 try {
                                     val inputBuffer = encoder.getInputBuffer(freeIndex)
                                     inputBuffer?.clear()
-                                    inputBuffer?.put(chunk)
+                                    inputBuffer?.put(chunk.data, 0, chunk.size)
                                     encoder.queueInputBuffer(freeIndex, 0, chunk.size, ptsUs, 0)
                                 } catch (e: Exception) {
                                     Log.w(TAG, "Error queuing audio buffer asynchronously", e)
+                                } finally {
+                                    pcmPool.offer(chunk)
                                 }
                             } else {
                                 audioQueue.offer(chunk)
                             }
+                        } else {
+                            pcmPool.offer(chunk)
                         }
                     }
                 }
@@ -738,8 +774,27 @@ class HevcLogRecorder(
             }
         }
 
+        // Truncate pre-allocated storage to exact valid MP4 byte length
+        try {
+            fileDescriptor?.fileDescriptor?.let { fd ->
+                if (fd.valid()) {
+                    val exactLen = getMp4ExactLength(fd)
+                    val truncateLen = if (exactLen > 0L) exactLen else totalBytesWritten
+                    if (truncateLen > 0L) {
+                        Os.ftruncate(fd, truncateLen)
+                        Log.i(TAG, "Truncated MP4 file to exact valid length: $truncateLen bytes")
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to truncate pre-allocated MP4 storage", e)
+        }
+
         fileDescriptor?.close()
         fileDescriptor = null
+
+        // Final metrics report for completed recording
+        onMetricsUpdate?.invoke(lastVideoPtsUs / 1_000_000L, totalBytesWritten, 0)
 
         // Finalize WAV sidecar file header with exact length
         if (shouldRecordWavSidecar) {
@@ -812,6 +867,49 @@ class HevcLogRecorder(
 
         inputSurface?.release()
         inputSurface = null
+    }
+
+    /**
+     * Parses top-level ISO-BMFF box sizes (ftyp, mdat, moov, etc.) to determine the exact
+     * valid byte length written by MediaMuxer before truncating pre-allocated space.
+     */
+    private fun getMp4ExactLength(fd: FileDescriptor): Long {
+        return try {
+            var offset = 0L
+            val headerBuf = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+            while (true) {
+                headerBuf.clear()
+                headerBuf.limit(8)
+                Os.lseek(fd, offset, OsConstants.SEEK_SET)
+                val bytesRead = Os.read(fd, headerBuf)
+                if (bytesRead < 8) break
+                headerBuf.flip()
+                var boxSize = headerBuf.getInt().toLong() and 0xFFFFFFFFL
+                val typeBytes = ByteArray(4)
+                headerBuf.get(typeBytes)
+                val boxType = String(typeBytes, Charsets.US_ASCII)
+
+                if (boxType !in listOf("ftyp", "mdat", "moov", "free", "wide", "skip", "uuid")) {
+                    break
+                }
+                if (boxSize == 1L) {
+                    headerBuf.clear()
+                    headerBuf.limit(8)
+                    val extraRead = Os.read(fd, headerBuf)
+                    if (extraRead < 8) break
+                    headerBuf.flip()
+                    boxSize = headerBuf.getLong()
+                }
+                if (boxSize <= 0L) {
+                    break
+                }
+                offset += boxSize
+            }
+            if (offset > 0L) offset else -1L
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to parse exact MP4 length", e)
+            -1L
+        }
     }
 
     fun release() {

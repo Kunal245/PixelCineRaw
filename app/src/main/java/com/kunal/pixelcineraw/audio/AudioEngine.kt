@@ -39,6 +39,7 @@ class AudioEngine(
         private set
 
     var audioGain = 1.0f
+    private var lastVuUpdateMs: Long = 0L
 
     // Callback when raw PCM buffer is available for video muxer encoder
     var onPcmDataAvailable: ((buffer: ByteArray, bytesRead: Int, presentationTimeUs: Long) -> Unit)? = null
@@ -147,6 +148,10 @@ class AudioEngine(
         val dbL = (20.0 * log10(scaledL / 32768.0)).toFloat().coerceIn(-60f, 0f)
         val dbR = (20.0 * log10(scaledR / 32768.0)).toFloat().coerceIn(-60f, 0f)
 
-        onLevelsUpdate(dbL, dbR)
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastVuUpdateMs >= 66L) { // Throttle live VU meter UI updates to 15Hz
+            lastVuUpdateMs = now
+            onLevelsUpdate(dbL, dbR)
+        }
     }
 }
