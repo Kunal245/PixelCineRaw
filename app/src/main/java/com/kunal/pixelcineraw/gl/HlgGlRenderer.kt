@@ -700,6 +700,7 @@ void main() {
                     if (eglSurf != EGL14.EGL_NO_SURFACE) {
                         previewEglSurface = eglSurf
                         EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)
+                        EGL14.eglSwapInterval(eglDisplay, 0) // 100% non-blocking: never waits for vsync, never stalls encoder
                         Log.i(TAG, "Preview surface initialized (${vW}x$vH, stream=${sW}x$sH, HDR=$isCurrentPreviewHdr)")
                     }
                 }
@@ -744,6 +745,7 @@ void main() {
                     if (eglSurf != EGL14.EGL_NO_SURFACE) {
                         previewEglSurface = eglSurf
                         EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)
+                        EGL14.eglSwapInterval(eglDisplay, 0)
                         Log.i(TAG, "Recreated preview EGL surface for profile $profile (colorspace=0x${Integer.toHexString(currentEglColorspace)}, HDR=$isCurrentPreviewHdr)")
                     }
                 }
@@ -986,6 +988,7 @@ void main() {
                     if (eglSurf != EGL14.EGL_NO_SURFACE) {
                         previewEglSurface = eglSurf
                         EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)
+                        EGL14.eglSwapInterval(eglDisplay, 0)
                         Log.i(TAG, "Preview EGL surface set successfully (${vW}x$vH, stream=${sW}x$sH, HDR=$isCurrentPreviewHdr)")
                     }
                 }
@@ -1148,7 +1151,9 @@ void main() {
 
         try {
             // 1. MUST make EGL context current BEFORE calling updateTexImage()
-            if (!EGL14.eglMakeCurrent(eglDisplay, pSurf, pSurf, eglContext)) {
+            // Make current with encoder surface if available, otherwise preview surface
+            val initialSurf = if (eSurf != null && eSurf != EGL14.EGL_NO_SURFACE) eSurf else pSurf
+            if (!EGL14.eglMakeCurrent(eglDisplay, initialSurf, initialSurf, eglContext)) {
                 Log.w(TAG, "eglMakeCurrent failed in renderFrame: 0x${Integer.toHexString(EGL14.eglGetError())}")
                 return
             }
@@ -1195,135 +1200,140 @@ void main() {
                 Log.d("PixelCineHDR", "GL frame rendered successfully (mode=$currentColorMode)")
             }
 
-            // 3. Render directly to Viewfinder using full SurfaceView dimensions
-            EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_WIDTH, queryWidth, 0)
-            EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
-            val w = if (queryWidth[0] > 0) queryWidth[0] else previewWidth
-            val h = if (queryHeight[0] > 0) queryHeight[0] else previewHeight
-
-            GLES20.glViewport(0, 0, w, h)
-            GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-
-            val pMatrix = computePreviewMatrix(texMatrix, displayRotation, isFrontCamera)
-            val pAspect = computeAspectMatrix(previewAspectMatrix, streamWidth, streamHeight, w, h, displayRotation, anamorphicScale)
-            val effectiveLut = if (currentColorMode == 2 || currentColorMode == 3) 0 else currentLutPreset
-            drawQuad(
-                matrix = pMatrix,
-                aspectMatrix = pAspect,
-                falseColor = if (isFalseColorEnabled) 1 else 0,
-                lutPreset = effectiveLut
-            )
-            checkGlError("drawQuad preview")
-
-            // Real-time downsampled histogram & scene luma telemetry extraction (throttled to 8Hz during 4K 60fps)
-            val histogramIntervalMs = if (targetFps >= 60 && streamWidth >= 3840) 125L else 100L
-            val nowMs = SystemClock.uptimeMillis()
-            if (nowMs - lastHistogramSampleTimeMs >= histogramIntervalMs && onHistogramExtracted != null && w >= 16 && h >= 16) {
-                lastHistogramSampleTimeMs = nowMs
-                try {
-                    histogramPixelBuffer.rewind()
-                    GLES20.glReadPixels(w / 2 - 8, h / 2 - 8, 16, 16, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, histogramPixelBuffer)
-                    histogramPixelBuffer.rewind()
-
-                    val rCounts = IntArray(32)
-                    val gCounts = IntArray(32)
-                    val bCounts = IntArray(32)
-                    val lCounts = IntArray(32)
-                    var maxCount = 1
-
-                    for (i in 0 until 256) {
-                        val r = histogramPixelBuffer.get().toInt() and 0xFF
-                        val g = histogramPixelBuffer.get().toInt() and 0xFF
-                        val b = histogramPixelBuffer.get().toInt() and 0xFF
-                        histogramPixelBuffer.get() // skip alpha
-                        val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
-
-                        val rBin = r shr 3
-                        val gBin = g shr 3
-                        val bBin = b shr 3
-                        val lBin = luma shr 3
-
-                        rCounts[rBin]++
-                        gCounts[gBin]++
-                        bCounts[bBin]++
-                        lCounts[lBin]++
-
-                        if (rCounts[rBin] > maxCount) maxCount = rCounts[rBin]
-                        if (gCounts[gBin] > maxCount) maxCount = gCounts[gBin]
-                        if (bCounts[bBin] > maxCount) maxCount = bCounts[bBin]
-                        if (lCounts[lBin] > maxCount) maxCount = lCounts[lBin]
-                    }
-
-                    val redBins = FloatArray(32) { rCounts[it].toFloat() / maxCount }
-                    val greenBins = FloatArray(32) { gCounts[it].toFloat() / maxCount }
-                    val blueBins = FloatArray(32) { bCounts[it].toFloat() / maxCount }
-                    val lumaBins = FloatArray(32) { lCounts[it].toFloat() / maxCount }
-
-                    val data = HistogramData(redBins, greenBins, blueBins, lumaBins)
-                    onHistogramExtracted?.invoke(data)
-                } catch (e: Exception) {
-                    // Ignore transient buffer access issues
+            // 3. PRIORITY 1: Render and swap to MediaCodec HEVC Encoder FIRST (zero pipeline stalls)
+            if (eSurf != null && eSurf != EGL14.EGL_NO_SURFACE) {
+                if (initialSurf != eSurf) {
+                    EGL14.eglMakeCurrent(eglDisplay, eSurf, eSurf, eglContext)
                 }
+                EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_WIDTH, queryWidth, 0)
+                EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
+                val encW = if (queryWidth[0] > 0) queryWidth[0] else encoderWidth
+                val encH = if (queryHeight[0] > 0) queryHeight[0] else encoderHeight
+
+                GLES20.glViewport(0, 0, encW, encH)
+                GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+                val eMatrix = computeEncoderMatrix(texMatrix, displayRotation, isFrontCamera)
+                val eAspect = computeAspectMatrix(encoderAspectMatrix, streamWidth, streamHeight, encW, encH, displayRotation, 1.0f)
+                val effectiveEncoderLut = if (currentColorMode == 2 || currentColorMode == 3) {
+                    0
+                } else {
+                    if (isLutBakeEnabled) currentLutPreset else 0
+                }
+                drawQuad(
+                    matrix = eMatrix,
+                    aspectMatrix = eAspect,
+                    falseColor = 0,
+                    lutPreset = effectiveEncoderLut
+                )
+                checkGlError("drawQuad encoder")
+
+                // Exact quantized mathematical frame cadence (ptsNs = frameIndex * (1_000_000_000L / targetFps))
+                val nowNs = System.nanoTime()
+                val frameDurationNs = 1_000_000_000L / maxOf(1, targetFps)
+
+                if (recordingStartNs < 0L) {
+                    recordingStartNs = nowNs
+                    recordedFrameIndex = 0L
+                    lastInputFrameTimeNs = nowNs
+                    onFirstEncoderFrame?.invoke(recordingStartNs)
+                } else {
+                    val deltaNs = nowNs - lastInputFrameTimeNs
+                    lastInputFrameTimeNs = nowNs
+                    // Advance frameIndex by 2 if genuine sensor drop > 1.7 * frameDurationNs occurred
+                    if (deltaNs > 1.7 * frameDurationNs) {
+                        val droppedSteps = Math.round(deltaNs.toDouble() / frameDurationNs.toDouble()).toLong().coerceAtLeast(2L)
+                        recordedFrameIndex += droppedSteps
+                    } else {
+                        recordedFrameIndex += 1L
+                    }
+                }
+
+                val ptsNs = recordedFrameIndex * frameDurationNs
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, eSurf, ptsNs)
+                GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, invalidateAttachments, 0)
+                EGL14.eglSwapBuffers(eglDisplay, eSurf)
             }
 
-            // Viewfinder screen pass: invalidate depth/stencil tile memory on Mali-G715 before swap
-            GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, invalidateAttachments, 0)
-            EGL14.eglSwapBuffers(eglDisplay, pSurf)
+            // 4. PRIORITY 2: Render to Viewfinder screen preview with NON-BLOCKING eglSwapInterval(0)
+            if (EGL14.eglMakeCurrent(eglDisplay, pSurf, pSurf, eglContext)) {
+                EGL14.eglSwapInterval(eglDisplay, 0) // Ensure 100% non-blocking viewfinder presentation
 
-            // 4. Render to MediaCodec HEVC Encoder if recording (exact upright matrix matching viewfinder)
-            if (eSurf != null && eSurf != EGL14.EGL_NO_SURFACE) {
-                if (EGL14.eglMakeCurrent(eglDisplay, eSurf, eSurf, eglContext)) {
-                    EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_WIDTH, queryWidth, 0)
-                    EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
-                    val encW = if (queryWidth[0] > 0) queryWidth[0] else encoderWidth
-                    val encH = if (queryHeight[0] > 0) queryHeight[0] else encoderHeight
+                EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_WIDTH, queryWidth, 0)
+                EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
+                val w = if (queryWidth[0] > 0) queryWidth[0] else previewWidth
+                val h = if (queryHeight[0] > 0) queryHeight[0] else previewHeight
 
-                    GLES20.glViewport(0, 0, encW, encH)
-                    GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
-                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                GLES20.glViewport(0, 0, w, h)
+                GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-                    val eMatrix = computeEncoderMatrix(texMatrix, displayRotation, isFrontCamera)
-                    val eAspect = computeAspectMatrix(encoderAspectMatrix, streamWidth, streamHeight, encW, encH, displayRotation, 1.0f)
-                    val effectiveEncoderLut = if (currentColorMode == 2 || currentColorMode == 3) {
-                        0
-                    } else {
-                        if (isLutBakeEnabled) currentLutPreset else 0
-                    }
-                    drawQuad(
-                        matrix = eMatrix,
-                        aspectMatrix = eAspect,
-                        falseColor = 0,
-                        lutPreset = effectiveEncoderLut
-                    )
-                    checkGlError("drawQuad encoder")
+                val pMatrix = computePreviewMatrix(texMatrix, displayRotation, isFrontCamera)
+                val pAspect = computeAspectMatrix(previewAspectMatrix, streamWidth, streamHeight, w, h, displayRotation, anamorphicScale)
+                val effectiveLut = if (currentColorMode == 2 || currentColorMode == 3) 0 else currentLutPreset
+                drawQuad(
+                    matrix = pMatrix,
+                    aspectMatrix = pAspect,
+                    falseColor = if (isFalseColorEnabled) 1 else 0,
+                    lutPreset = effectiveLut
+                )
+                checkGlError("drawQuad preview")
 
-                    // Exact quantized mathematical frame cadence (ptsNs = frameIndex * (1_000_000_000L / targetFps))
-                    val nowNs = System.nanoTime()
-                    val frameDurationNs = 1_000_000_000L / maxOf(1, targetFps)
+                // Real-time downsampled histogram & scene luma telemetry extraction (throttled to 8Hz during 4K 60fps)
+                val histogramIntervalMs = if (targetFps >= 60 && streamWidth >= 3840) 125L else 100L
+                val nowMs = SystemClock.uptimeMillis()
+                if (nowMs - lastHistogramSampleTimeMs >= histogramIntervalMs && onHistogramExtracted != null && w >= 16 && h >= 16) {
+                    lastHistogramSampleTimeMs = nowMs
+                    try {
+                        histogramPixelBuffer.rewind()
+                        GLES20.glReadPixels(w / 2 - 8, h / 2 - 8, 16, 16, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, histogramPixelBuffer)
+                        histogramPixelBuffer.rewind()
 
-                    if (recordingStartNs < 0L) {
-                        recordingStartNs = nowNs
-                        recordedFrameIndex = 0L
-                        lastInputFrameTimeNs = nowNs
-                        onFirstEncoderFrame?.invoke(recordingStartNs)
-                    } else {
-                        val deltaNs = nowNs - lastInputFrameTimeNs
-                        lastInputFrameTimeNs = nowNs
-                        // Advance frameIndex by 2 if genuine sensor drop > 1.7 * frameDurationNs occurred
-                        if (deltaNs > 1.7 * frameDurationNs) {
-                            val droppedSteps = Math.round(deltaNs.toDouble() / frameDurationNs.toDouble()).toLong().coerceAtLeast(2L)
-                            recordedFrameIndex += droppedSteps
-                        } else {
-                            recordedFrameIndex += 1L
+                        val rCounts = IntArray(32)
+                        val gCounts = IntArray(32)
+                        val bCounts = IntArray(32)
+                        val lCounts = IntArray(32)
+                        var maxCount = 1
+
+                        for (i in 0 until 256) {
+                            val r = histogramPixelBuffer.get().toInt() and 0xFF
+                            val g = histogramPixelBuffer.get().toInt() and 0xFF
+                            val b = histogramPixelBuffer.get().toInt() and 0xFF
+                            histogramPixelBuffer.get() // skip alpha
+                            val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
+
+                            val rBin = r shr 3
+                            val gBin = g shr 3
+                            val bBin = b shr 3
+                            val lBin = luma shr 3
+
+                            rCounts[rBin]++
+                            gCounts[gBin]++
+                            bCounts[bBin]++
+                            lCounts[lBin]++
+
+                            if (rCounts[rBin] > maxCount) maxCount = rCounts[rBin]
+                            if (gCounts[gBin] > maxCount) maxCount = gCounts[gBin]
+                            if (bCounts[bBin] > maxCount) maxCount = bCounts[bBin]
+                            if (lCounts[lBin] > maxCount) maxCount = lCounts[lBin]
                         }
-                    }
 
-                    val ptsNs = recordedFrameIndex * frameDurationNs
-                    EGLExt.eglPresentationTimeANDROID(eglDisplay, eSurf, ptsNs)
-                    GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, invalidateAttachments, 0)
-                    EGL14.eglSwapBuffers(eglDisplay, eSurf)
+                        val redBins = FloatArray(32) { rCounts[it].toFloat() / maxCount }
+                        val greenBins = FloatArray(32) { gCounts[it].toFloat() / maxCount }
+                        val blueBins = FloatArray(32) { bCounts[it].toFloat() / maxCount }
+                        val lumaBins = FloatArray(32) { lCounts[it].toFloat() / maxCount }
+
+                        val data = HistogramData(redBins, greenBins, blueBins, lumaBins)
+                        onHistogramExtracted?.invoke(data)
+                    } catch (e: Exception) {
+                        // Ignore transient buffer access issues
+                    }
                 }
+
+                // Viewfinder screen pass: invalidate depth/stencil tile memory on Mali-G715 before swap
+                GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, invalidateAttachments, 0)
+                EGL14.eglSwapBuffers(eglDisplay, pSurf)
             }
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {

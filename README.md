@@ -6,7 +6,7 @@
 *Built with Kotlin, Jetpack Compose, Camera2 API, and OpenGL ES 3.0.*
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release: v1.5.0](https://img.shields.io/badge/Release-v1.5.0%20(Stable)-brightgreen.svg)](https://github.com/kunalnimje/PixelCineRaw/releases/tag/v1.5.0)
+[![Release: v1.5.1](https://img.shields.io/badge/Release-v1.5.1%20(Stable)-brightgreen.svg)](https://github.com/kunalnimje/PixelCineRaw/releases/tag/v1.5.1)
 [![Platform](https://img.shields.io/badge/Platform-Android%2014+-green.svg)](https://developer.android.com)
 [![Hardware Tuned](https://img.shields.io/badge/Tuned%20For-Google%20Pixel%209a%20(Tensor%20G4)-orange.svg)](https://store.google.com)
 [![HDR Pipeline](https://img.shields.io/badge/Color-HLG10%20%7C%20HDR10%2B-purple.svg)]()
@@ -26,7 +26,10 @@ Unlike stock camera apps that apply heavy spatial noise reduction, aggressive ed
 
 ## ✨ Key Features
 
-### ⚡ Zero-Drop 4K 60fps Pipeline & ADPF Optimization (v1.5.0)
+### ⚡ Zero-Drop 4K 60fps Pipeline & ADPF Optimization (v1.5.1)
+- **Encoder Surface Priority & Non-Blocking Screen Preview:** Renders and swaps buffers to the `MediaCodec` `encoderSurface` FIRST on every camera frame, guaranteeing the 4K 60fps hardware encoder receives immediate priority. Calls `EGL14.eglSwapInterval(eglDisplay, 0)` on the viewfinder surface so screen display presentation is 100% non-blocking and never stalls the video recording pipeline waiting for display VSYNC compositor ticks.
+- **Hardware Continuous `TEMPLATE_RECORD` & Streamlining:** Uses `CameraDevice.TEMPLATE_RECORD` continuously, configuring Tensor G4's ISP for sustained high-throughput 4K 60fps streaming and eliminating transition hiccups. Streamlines repeating request target surfaces to output directly to the OpenGL input surface.
+- **Full OIS + EIS Stabilization at 4K 60fps:** Combines optical image stabilization (`LENS_OPTICAL_STABILIZATION_MODE_ON`) with hardware video stabilization (`CONTROL_VIDEO_STABILIZATION_MODE_ON`), delivering rock-solid handheld stabilization at 4K 60fps without the ISP starvation of preview projection warping.
 - **Capped Viewfinder Surface Buffer at Screen Resolution (`<= 1080p`):** The `MediaCodec` `encoderSurface` records at 100% full native `3840x2160` (4K UHD) while the `AutoFitSurfaceView` buffer (`holder.setFixedSize`) is dynamically capped at the phone screen's native resolution (`<= 1920x1080` in 16:9 or `<= 1440x1080` in 4:3 Open Gate). This cuts redundant screen fragment shading by 75% on the display surface during 4K recording, guaranteeing rock-solid $16.6\,\text{ms}$ frame budgets with zero video recording compression loss.
 - **Mali-G715 Tile Memory Invalidation:** Calls `GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 2, intArrayOf(GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT), 0)` directly before `EGL14.eglSwapBuffers` on both preview and encoder surfaces, eliminating depth/stencil tile buffer RAM writeback traffic on the Mali-G715 GPU.
 - **Tensor G4 ADPF Clock Lock (`PerformanceHintManager`):** Integrates Android's Application Dynamic Performance Framework on the dedicated OpenGL thread (`PixelCineHlgGl`, `tid = Process.myTid()`). Reports continuous frame duration metrics (`reportActualWorkDuration`) to the Android kernel CPU/GPU frequency governors, locking operating frequencies without thermal throttling or frame drops during extended 4K 60fps takes.

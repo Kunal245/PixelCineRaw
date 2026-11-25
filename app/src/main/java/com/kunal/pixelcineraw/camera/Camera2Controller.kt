@@ -716,21 +716,19 @@ class Camera2Controller(
         val stateVal = _state.value
 
         try {
-            val template = if (stateVal.isRecording) {
-                CameraDevice.TEMPLATE_RECORD
-            } else {
-                CameraDevice.TEMPLATE_PREVIEW
-            }
+            val template = CameraDevice.TEMPLATE_RECORD
 
             val streamSurface = hlgGlRenderer?.inputSurface ?: pSurface
 
             val builder = device.createCaptureRequest(template).apply {
                 addTarget(streamSurface)
 
-                // Add raw surface if in RAW mode
-                rawImageReader?.let { reader ->
-                    if (reader.surface.isValid) {
-                        addTarget(reader.surface)
+                // Add raw surface ONLY if in RAW_DNG mode
+                if (stateVal.recordingFormat == RecordingFormat.RAW_DNG) {
+                    rawImageReader?.let { reader ->
+                        if (reader.surface.isValid) {
+                            addTarget(reader.surface)
+                        }
                     }
                 }
             }
@@ -961,7 +959,13 @@ class Camera2Controller(
                 if (spec.supportsOis) {
                     builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 }
-                val eisMode = if (spec.supportsPreviewStabilization && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // At 4K 60fps, prefer standard hardware video stabilization (CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                // which runs natively on the video encoder stream without the heavier real-time gyro projection warping pipeline
+                // of PREVIEW_STABILIZATION that starves the 60fps pipeline.
+                val is4k60 = state.targetFps >= 60 && (state.videoResolution.width >= 3800 || state.videoResolution.height >= 2160)
+                val eisMode = if (is4k60 && spec.supportsEis) {
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                } else if (spec.supportsPreviewStabilization && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
                 } else if (spec.supportsEis) {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
