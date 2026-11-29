@@ -1,30 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M31,63.928c0,0 6.4,-11 12.1,-13.1c7.2,-2.6 26,-1.4 26,-1.4l38.1,38.1L107,108.928l-32,-1L31,63.928z">
-        <aapt:attr name="android:fillColor">
+
+    <!-- All elements strictly inside 66dp safe zone (radius <= 31dp around 54,54) -->
+
+    <!-- Outer recessed anodized barrel shadow -->
+    <path
+        android:fillColor="#07080A"
+        android:pathData="M54,54m-30.5,0a30.5,30.5 0,1 1,61 0a30.5,30.5 0,1 1,-61 0" />
+
+    <!-- Studio silver cinema prime bezel (#F3F4F6) with subtle top-to-bottom metallic gradient -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,54m-27.5,0a27.5,27.5 0,1 1,55 0a27.5,27.5 0,1 1,-55 0"
+        android:strokeWidth="3.0">
+        <aapt:attr name="android:strokeColor">
             <gradient
-                android:endX="85.84757"
-                android:endY="92.4963"
-                android:startX="42.9492"
-                android:startY="49.59793"
+                android:endX="54"
+                android:endY="82"
+                android:startX="54"
+                android:startY="26"
                 android:type="linear">
                 <item
-                    android:color="#44000000"
+                    android:color="#F3F4F6"
                     android:offset="0.0" />
                 <item
-                    android:color="#00000000"
+                    android:color="#D1D5DB"
+                    android:offset="0.55" />
+                <item
+                    android:color="#9CA3AF"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
+
+    <!-- Inner machined step ring -->
     <path
-        android:fillColor="#FFFFFF"
-        android:fillType="nonZero"
-        android:pathData="M65.3,45.828l3.8,-6.6c0.2,-0.4 0.1,-0.9 -0.3,-1.1c-0.4,-0.2 -0.9,-0.1 -1.1,0.3l-3.9,6.7c-6.3,-2.8 -13.4,-2.8 -19.7,0l-3.9,-6.7c-0.2,-0.4 -0.7,-0.5 -1.1,-0.3C38.8,38.328 38.7,38.828 38.9,39.228l3.8,6.6C36.2,49.428 31.7,56.028 31,63.928h46C76.3,56.028 71.8,49.428 65.3,45.828zM43.4,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2c-0.3,-0.7 -0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C45.3,56.528 44.5,57.328 43.4,57.328L43.4,57.328zM64.6,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2s-0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C66.5,56.528 65.6,57.328 64.6,57.328L64.6,57.328z"
-        android:strokeWidth="1"
-        android:strokeColor="#00000000" />
+        android:fillColor="#0E1015"
+        android:pathData="M54,54m-25.2,0a25.2,25.2 0,1 1,50.4 0a25.2,25.2 0,1 1,-50.4 0"
+        android:strokeWidth="0.6"
+        android:strokeColor="#33FFFFFF" />
+
+    <!-- Subtle anti-reflective cobalt coating hairline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,54m-22.4,0a22.4,22.4 0,1 1,44.8 0a22.4,22.4 0,1 1,-44.8 0"
+        android:strokeWidth="0.7"
+        android:strokeColor="#3A60A5FA" />
+
+    <!-- Deep optical glass center core (visible through hexagonal iris aperture) -->
+    <path android:pathData="M54,54m-11.5,0a11.5,11.5 0,1 1,23 0a11.5,11.5 0,1 1,-23 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="50.5"
+                android:centerY="50.5"
+                android:gradientRadius="13"
+                android:type="radial">
+                <item
+                    android:color="#162136"
+                    android:offset="0.0" />
+                <item
+                    android:color="#090C12"
+                    android:offset="0.65" />
+                <item
+                    android:color="#040507"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Specular optical reflections on the inner glass core -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47.2,50.2A7.8,7.8 0,0 1,56.5 46.4"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.2"
+        android:strokeColor="#5593C5FD" />
+    <path
+        android:fillColor="#77FFFFFF"
+        android:pathData="M49.2,49.5a1.1,1.1 0,1 1,2.2 0a1.1,1.1 0,1 1,-2.2 0" />
+
+    <!-- 6 Geometric Metallic Iris Blades around hexagonal aperture (R_ap=10.0, R_out=21.5) -->
+    <!-- Blade 0 -->
+    <path
+        android:fillColor="#272C36"
+        android:pathData="M64.00,54.00 L51.66,75.37 A21.5,21.5 0,0 0,71.34 66.71 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#0B0C0E" />
+    <!-- Blade 1 -->
+    <path
+        android:fillColor="#1E222A"
+        android:pathData="M59.00,62.66 L34.32,62.66 A21.5,21.5 0,0 0,51.66 75.37 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#0B0C0E" />
+    <!-- Blade 2 -->
+    <path
+        android:fillColor="#2D333E"
+        android:pathData="M49.00,62.66 L36.66,41.29 A21.5,21.5 0,0 0,34.32 62.66 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#0B0C0E" />
+    <!-- Blade 3 -->
+    <path
+        android:fillColor="#232832"
+        android:pathData="M44.00,54.00 L56.34,32.63 A21.5,21.5 0,0 0,36.66 41.29 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#0B0C0E" />
+    <!-- Blade 4 -->
+    <path
+        android:fillColor="#343A47"
+        android:pathData="M49.00,45.34 L73.68,45.34 A21.5,21.5 0,0 0,56.34 32.63 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#0B0C0E" />
+    <!-- Blade 5 -->
+    <path
+        android:fillColor="#2B303B"
+        android:pathData="M59.00,45.34 L71.34,66.71 A21.5,21.5 0,0 0,73.68 45.34 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#0B0C0E" />
+
+    <!-- Crisp silver hairline bevel around outer iris boundary -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,54m-21.5,0a21.5,21.5 0,1 1,43 0a21.5,21.5 0,1 1,-43 0"
+        android:strokeWidth="0.65"
+        android:strokeColor="#48F3F4F6" />
+
+    <!-- Signature Arri/Leica Crimson Tally Dot (#FF2D3B) on Top-Right Bezel (73.45, 34.55) -->
+    <path
+        android:fillColor="#0B0C0E"
+        android:pathData="M73.45,34.55m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0" />
+    <path
+        android:fillColor="#FF2D3B"
+        android:pathData="M73.45,34.55m-2.35,0a2.35,2.35 0,1 1,4.7 0a2.35,2.35 0,1 1,-4.7 0" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M72.7,33.8a0.75,0.75 0,1 1,1.5 0a0.75,0.75 0,1 1,-1.5 0" />
 </vector>
