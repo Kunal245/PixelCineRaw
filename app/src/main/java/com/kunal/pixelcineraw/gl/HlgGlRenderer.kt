@@ -437,11 +437,6 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
     }
 
     yOut = clamp(yOut, 0.0, 1.0);
-    // Gentle high-ISO sensor black-level toe: settles lifted dark pedestal noise into rich black (0.0)
-    float toeStrength = smoothstep(500.0, 1400.0, fIso);
-    float toeCurve = smoothstep(0.008, 0.048, yOut);
-    yOut = mix(yOut, yOut * toeCurve, toeStrength);
-
     return yCbCrToRgb(yOut, cbcrOut);
 }
 
@@ -460,17 +455,18 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
-// Luminance-driven uniform linear black toe:
-// Neutralizes sub-pedestal chroma (yLin < 0.009) and tapers all 3 RGB channels uniformly to 0.000
-// BEFORE Rec.2020 / HLG10 / HDR10+ PQ / PIXEL-LOG / REC.709 encoding so single-channel sparkles are impossible.
+// Luminance-driven uniform linear black toe at true sensor dark-current floor:
+// Neutralizes sub-pedestal chroma (yLin < 0.0014) and tapers all 3 RGB channels uniformly to 0.000 (yLin < 0.0009)
+// BEFORE Rec.2020 / HLG10 / HDR10+ PQ / PIXEL-LOG / REC.709 encoding so single-channel sparkles are impossible
+// while keeping 100% of real night shadow detail (yLin > 0.001) fully uncrushed.
 vec3 applyLinearBlackToe(vec3 linearRgb, int iso) {
     float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
     float isoFactor = smoothstep(400.0, 1400.0, float(iso));
-    if (isoFactor <= 0.0 || yLin >= 0.009) {
+    if (isoFactor <= 0.0 || yLin >= 0.0014) {
         return linearRgb;
     }
-    vec3 neutralized = mix(linearRgb, vec3(yLin), (1.0 - smoothstep(0.0015, 0.009, yLin)) * isoFactor);
-    return neutralized * mix(1.0, smoothstep(0.0015, 0.0075, yLin), isoFactor);
+    vec3 neutralized = mix(linearRgb, vec3(yLin), (1.0 - smoothstep(0.0003, 0.0014, yLin)) * isoFactor);
+    return neutralized * mix(1.0, smoothstep(0.0002, 0.0009, yLin), isoFactor);
 }
 
 void main() {

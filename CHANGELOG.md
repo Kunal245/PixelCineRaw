@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.11] — 2026-11-30
+
+### True-Floor Linear Black Toe & Night Shadow Restoration (`HlgGlRenderer.kt`)
+- **Night Shadow Uncrush:** Lowered the linear black-toe ceiling by ~10× down to the true sensor dark-current floor (`smoothstep(0.0002, 0.0009, yLin)` and `smoothstep(0.0003, 0.0014, yLin)`), keeping real night shadow detail (`yLin > 0.001`) 100% uncrushed while covered-lens dark current clamps cleanly to `0.000`.
+- **Removed Post-Curve Black Toe:** Removed the redundant post-curve gamma toe (`smoothstep(0.008, 0.048, yOut)`) from `applyCinemaIspPass` to ensure linear dark current handling is unified in `applyLinearBlackToe` without double-dipping into near-black shadows.
+
+---
+
 ## [v2.1.10] — 2026-11-30
 
 ### Luminance-Driven Uniform Linear Black Toe (`HlgGlRenderer.kt`)
