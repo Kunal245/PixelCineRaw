@@ -107,6 +107,7 @@ jobs:
             echo ""
             echo "## 🚀 Release Highlights"
             echo ""
+            echo "- **v2.1.7 — Full Shadow Color Preservation:** Restricted the black-level chroma neutralizer ceiling in \`HlgGlRenderer.kt\` strictly to pitch-black pedestal levels (\`0.035–0.065\`, \`0.65\` max blend) so dimly lit walls and mid-shadows keep 100% natural color while the 10-texel chroma filter cleans noise."
             echo "- **v2.1.6 — High-ISO Black-Level Toe & Subtle Shadow Grain:** Added an ISO-scaled black-level toe (\`smoothstep(0.008, 0.048, y)\`) and reduced monochrome shadow grain amplitude by ~60% in \`HlgGlRenderer.kt\` so pitch-black/covered-lens frames settle cleanly into deep black with zero speckles."
             echo "- **v2.1.5 — ISO-Scaled Deep-Shadow Chroma Neutralizer Ceiling:** Scaled the shadow neutralizer ceiling smoothly with ISO (\`0.08\` daylight → \`0.22\` high ISO) in \`HlgGlRenderer.kt\` to eliminate covered-lens/high-ISO purple-red pedestal tint in total darkness and corners."
             echo "- **v2.1.4 — 10-Texel Cinema Chroma Stripper & Shadow Tint Neutralizer:** Added wide \`±10.0\`-texel + inner \`±2.0\`-texel edge-aware \`Cb/Cr\` chroma stripper, near-black shadow chroma neutralizer (\`luma < 0.09\`) to remove reddish/magenta sensor tint, and edge-preserving flat-shadow luma denoise with structural edge clarity."

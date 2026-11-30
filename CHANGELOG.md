@@ -4,6 +4,13 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.7] — 2026-11-30
+
+### Full Shadow Color Preservation (`HlgGlRenderer.kt`)
+- **Pitch-Black Pedestal Neutralizer Only (`luma < 0.065`):** Lowered `neutralCeil` back to `mix(0.035, 0.065, smoothstep(400.0, 1500.0, fIso))` with a softened `0.65` max blend weight so dimly lit walls, fabrics, and mid-shadows (`luma > 0.065`) preserve **100% of their natural color** while the `10`-texel edge-aware chroma stripper cleans color noise.
+
+---
+
 ## [v2.1.6] — 2026-11-30
 
 ### High-ISO Black-Level Toe & Subtle Shadow Grain (`HlgGlRenderer.kt`)
