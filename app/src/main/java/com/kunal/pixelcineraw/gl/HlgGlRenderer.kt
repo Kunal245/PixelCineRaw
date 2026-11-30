@@ -455,18 +455,17 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
-// Luminance-driven uniform linear black toe at true sensor dark-current floor:
-// Neutralizes sub-pedestal chroma (yLin < 0.0014) and tapers all 3 RGB channels uniformly to 0.000 (yLin < 0.0009)
-// BEFORE Rec.2020 / HLG10 / HDR10+ PQ / PIXEL-LOG / REC.709 encoding so single-channel sparkles are impossible
-// while keeping 100% of real night shadow detail (yLin > 0.001) fully uncrushed.
+// Luminance-driven linear dark-current neutralizer with soft non-crushing toe:
+// Neutralizes covered-lens dark-current chroma (yLin < 0.0032) to pure neutral vec3(yLin)
+// with a gentle 0.35 soft floor (never hard crushing shadows to zero) before HDR/Log encoding.
 vec3 applyLinearBlackToe(vec3 linearRgb, int iso) {
     float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
     float isoFactor = smoothstep(400.0, 1400.0, float(iso));
-    if (isoFactor <= 0.0 || yLin >= 0.0014) {
+    if (isoFactor <= 0.0 || yLin >= 0.0032) {
         return linearRgb;
     }
-    vec3 neutralized = mix(linearRgb, vec3(yLin), (1.0 - smoothstep(0.0003, 0.0014, yLin)) * isoFactor);
-    return neutralized * mix(1.0, smoothstep(0.0002, 0.0009, yLin), isoFactor);
+    vec3 neutralized = mix(linearRgb, vec3(yLin), (1.0 - smoothstep(0.0008, 0.0032, yLin)) * isoFactor);
+    return neutralized * mix(1.0, mix(0.35, 1.0, smoothstep(0.0006, 0.0024, yLin)), isoFactor);
 }
 
 void main() {

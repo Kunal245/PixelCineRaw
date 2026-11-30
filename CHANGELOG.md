@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.12] — 2026-11-30
+
+### Sweet-Spot Dark-Current Neutralizer + Soft Non-Crushing Toe (`HlgGlRenderer.kt`)
+- **Neutral 0.0032 Dark-Current Floor:** Tuned the linear dark-current neutralizer in `applyLinearBlackToe` (`smoothstep(0.0008, 0.0032, yLin)`) to cleanly pull covered-lens sensor noise (`~0.0022` linear) to neutral gray `vec3(yLin)`, eliminating magenta/red static.
+- **Gentle 0.35 Soft Toe:** Replaced the hard zero crush with a non-crushing soft floor (`mix(0.35, 1.0, smoothstep(0.0006, 0.0024, yLin))` scaled by high ISO), preserving full night shadow detail while settling covered-lens static cleanly.
+
+---
+
 ## [v2.1.11] — 2026-11-30
 
 ### True-Floor Linear Black Toe & Night Shadow Restoration (`HlgGlRenderer.kt`)
