@@ -705,10 +705,10 @@ class Camera2Controller(
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
-                        val status = if (_state.value.colorProfile == ColorProfile.HLG_10BIT) {
-                            HdrPipelineStatus.CURVE_HLG10
-                        } else {
-                            HdrPipelineStatus.NONE
+                        val status = when (_state.value.colorProfile) {
+                            ColorProfile.HLG_10BIT -> HdrPipelineStatus.CURVE_HLG10
+                            ColorProfile.HDR10_PLUS -> HdrPipelineStatus.HDR10_PLUS
+                            else -> HdrPipelineStatus.NONE
                         }
                         _state.update { it.copy(hdrPipelineStatus = status) }
                         createAndSetRepeatingRequest()
@@ -1280,6 +1280,7 @@ class Camera2Controller(
             pendingZoomRatio.set(targetZoom)
             val isoRange = getActiveSensorIsoRange()
             hlgGlRenderer?.setSensorMaxIso(getActiveSensorMaxAnalogIso())
+            hlgGlRenderer?.resetTemporalHistory()
             if (_state.value.iso !in isoRange.lower..isoRange.upper) {
                 val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
                 _state.update { it.copy(iso = clamped) }
@@ -1335,6 +1336,7 @@ class Camera2Controller(
 
         val isoRange = getActiveSensorIsoRange()
         hlgGlRenderer?.setSensorMaxIso(getActiveSensorMaxAnalogIso())
+        hlgGlRenderer?.resetTemporalHistory()
         if (_state.value.iso !in isoRange.lower..isoRange.upper) {
             val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
             _state.update { it.copy(iso = clamped) }

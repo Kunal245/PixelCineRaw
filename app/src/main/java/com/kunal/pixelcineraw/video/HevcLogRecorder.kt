@@ -54,7 +54,8 @@ class HevcLogRecorder(
         private const val PCM_POOL_CAPACITY = 32
         private const val PCM_BUFFER_SIZE = 32 * 1024
 
-        fun probeHasMain42210(): Boolean {
+        fun probeSupportedHevcProfiles(): Set<Int> {
+            val supported = mutableSetOf<Int>()
             try {
                 val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
                 for (codecInfo in codecList.codecInfos) {
@@ -64,17 +65,19 @@ class HevcLogRecorder(
                             val caps = codecInfo.getCapabilitiesForType(type)
                             val profileLevels = caps.profileLevels ?: continue
                             for (pl in profileLevels) {
-                                if (pl.profile == HEVC_PROFILE_MAIN_422_10) {
-                                    return true
-                                }
+                                supported.add(pl.profile)
                             }
                         }
                     }
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "Failed to probe HEVC 4:2:2 profile", e)
+                Log.w(TAG, "Failed to probe HEVC encoder profiles", e)
             }
-            return false
+            return supported
+        }
+
+        fun probeHasMain42210(): Boolean {
+            return probeSupportedHevcProfiles().contains(HEVC_PROFILE_MAIN_422_10)
         }
 
         fun getChromaBadge(intraFrameMode: IntraFrameMode): String {
@@ -407,13 +410,22 @@ class HevcLogRecorder(
         }
 
         val iFrameInterval = if (isAllIntra) 0 else 1
-        val is422 = probeHasMain42210()
-        val defaultProfile = if (is422) {
-            HEVC_PROFILE_MAIN_422_10
-        } else if (codec.is10Bit || isHdr) {
-            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-        } else {
-            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+        val supportedProfiles = probeSupportedHevcProfiles()
+        val is422 = supportedProfiles.contains(HEVC_PROFILE_MAIN_422_10)
+        val profileCandidates: List<Int> = when {
+            colorProfile == ColorProfile.HDR10_PLUS -> buildList {
+                if (supportedProfiles.contains(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)) {
+                    add(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+                }
+                if (supportedProfiles.contains(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)) {
+                    add(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)
+                }
+                if (is422) add(HEVC_PROFILE_MAIN_422_10)
+                add(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+            }.distinct()
+            is422 -> listOf(HEVC_PROFILE_MAIN_422_10, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+            codec.is10Bit || isHdr -> listOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+            else -> listOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
         }
 
         val bitrateAttempts = if (isAllIntra) {
@@ -426,32 +438,34 @@ class HevcLogRecorder(
         var lastEx: Exception? = null
 
         for (b in bitrateAttempts) {
-            val profilesToTry = if (is422) {
-                listOf(defaultProfile, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
-            } else {
-                listOf(defaultProfile)
-            }
-
-            for (prof in profilesToTry) {
-                try {
-                    val videoFormat = createVideoFormat(
-                        targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode
-                    )
-                    val encoder = MediaCodec.createEncoderByType(targetMime)
-
-                    // Asynchronous Callback Mode: MUST be called before configure()
-                    encoder.setCallback(createVideoCallback(), videoHandler)
-                    encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    inputSurface = encoder.createInputSurface()
-                    videoEncoder = encoder
-                    configured = true
-                    Log.i(TAG, "Configured async video encoder: $targetMime, ${width}x${height}, ${fps}fps, ${b / 1_000_000}Mbps, prof=$prof, iFrameInt=$iFrameInterval")
-                    break
-                } catch (e: Exception) {
-                    lastEx = e
-                    videoEncoder?.release()
-                    videoEncoder = null
+            for (prof in profileCandidates) {
+                val rangesToTry = if (isHdr) {
+                    listOf(MediaFormat.COLOR_RANGE_FULL, MediaFormat.COLOR_RANGE_LIMITED)
+                } else {
+                    listOf(MediaFormat.COLOR_RANGE_FULL)
                 }
+                for (colorRange in rangesToTry) {
+                    try {
+                        val videoFormat = createVideoFormat(
+                            targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode, colorRange
+                        )
+                        val encoder = MediaCodec.createEncoderByType(targetMime)
+
+                        // Asynchronous Callback Mode: MUST be called before configure()
+                        encoder.setCallback(createVideoCallback(), videoHandler)
+                        encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        inputSurface = encoder.createInputSurface()
+                        videoEncoder = encoder
+                        configured = true
+                        Log.i(TAG, "Configured async video encoder: $targetMime, ${width}x${height}, ${fps}fps, ${b / 1_000_000}Mbps, prof=0x${Integer.toHexString(prof)}, range=$colorRange, iFrameInt=$iFrameInterval")
+                        break
+                    } catch (e: Exception) {
+                        lastEx = e
+                        videoEncoder?.release()
+                        videoEncoder = null
+                    }
+                }
+                if (configured) break
             }
             if (configured) break
         }
@@ -548,12 +562,20 @@ class HevcLogRecorder(
                 if (activeColorProfile == ColorProfile.HLG_10BIT) {
                     format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
-                    format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    if (!format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                        format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                    }
                 } else if (activeColorProfile == ColorProfile.HDR10_PLUS) {
                     format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-                    format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    if (!format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                        format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                    }
                 }
+                val outRange = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) format.getInteger(MediaFormat.KEY_COLOR_RANGE) else -1
+                val outStd = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else -1
+                val outXfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else -1
+                Log.i(TAG, "Encoder output format: profile=$activeColorProfile, std=$outStd, xfer=$outXfer, range=$outRange")
                 enqueueMuxerCommand(MuxerCommand.AddVideoTrack(format))
             }
 
@@ -647,7 +669,8 @@ class HevcLogRecorder(
         iFrameInterval: Int,
         profile: Int,
         colorProfile: ColorProfile,
-        intraFrameMode: IntraFrameMode
+        intraFrameMode: IntraFrameMode,
+        colorRange: Int = MediaFormat.COLOR_RANGE_FULL
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -671,7 +694,7 @@ class HevcLogRecorder(
                 ColorProfile.HLG_10BIT -> {
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
-                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
                     try {
                         setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing, true)
                     } catch (_: Exception) {}
@@ -679,7 +702,7 @@ class HevcLogRecorder(
                 ColorProfile.HDR10_PLUS -> {
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
                     try {
                         setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing, true)
                     } catch (_: Exception) {}

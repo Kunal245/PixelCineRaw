@@ -4,6 +4,19 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.3.0] — 2026-11-30
+
+### Reference-Grade HDR10+ Image Quality, Motion-Aligned Temporal Chroma Denoiser & Highlight Roll-Off (`HlgGlRenderer.kt`, `HevcLogRecorder.kt`, `Camera2Controller.kt`)
+- **Pure Optical Hardware ISP & 10-bit HEVC Main10 / Range Parity (`Camera2Controller.kt`, `HevcLogRecorder.kt`):**
+  - Kept `IspMode.CINEMA` on un-smeared optical hardware capture (`EDGE_MODE = OFF`, `NOISE_REDUCTION_MODE = OFF`, `SHADING_MODE = HIGH_QUALITY`, `COLOR_CORRECTION_ABERRATION_MODE = HIGH_QUALITY`, `HOT_PIXEL_MODE = HIGH_QUALITY`, `DISTORTION_CORRECTION_MODE = HIGH_QUALITY`) and fixed `HdrPipelineStatus.HDR10_PLUS` reporting in `onConfigured`.
+  - Probed and prioritized `HEVCProfileMain10HDR10Plus` / `HEVCProfileMain10HDR10` / `HEVCProfileMain10` (`>= 100 Mbps` at `60fps`) with `COLOR_STANDARD_BT2020`, `COLOR_TRANSFER_ST2084`, and `COLOR_RANGE_FULL` (preserving the encoder's negotiated output `KEY_COLOR_RANGE` in `onOutputFormatChanged` for 100% VUI/MP4 range parity).
+- **Zero-Ghosting Half-Res `RGBA16F` Motion-Aligned Chroma-Only Temporal Accumulator (`HlgGlRenderer.kt`):**
+  - Added a half-resolution `GL_RGBA16F` ping-pong FBO pass that performs a `3×3` neighbor search (`±2` half-res texels) for minimum multi-feature SAD (`Y + Y_avg + CbCr`) and strict chroma-jump disocclusion gating, blending **only `Cb/Cr` chroma** (`alpha <= 0.60`) while keeping full-resolution optical luminance `Y` micro-grain 100% crisp and un-blurred.
+- **Exact PQ Zero-Black Floor, 10-Bit Code-Space Dither & `800 -> 1000 nit` Photographic Highlight Shoulder (`HlgGlRenderer.kt`):**
+  - Fixed `encodePq` zero-floor clamping so `0.000` maps cleanly to `0.000` true black, moved triangular `IGN` dither into 10-bit encoded code space (`0.5 / 1023.0`), added a subtle high-ISO linear dark-current pedestal settle (`0.00016`), and implemented `applyHdrPhotographicHighlightRollOff` (`C1`-continuous Soft-Knee from `800 -> 1000 nits` in linear `Rec.2020`) prior to ST.2084 PQ and HLG encoding.
+
+---
+
 ## [v2.2.4] — 2026-11-30
 
 ### Post-Neighbor Sub-Floor Chroma Neutralizer & Analog ISO Ceiling Fix (`HlgGlRenderer.kt` & `Camera2Controller.kt`)
