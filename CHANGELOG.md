@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.5.0] — 2026-11-30
+
+### `150 Mbps` VBR HEVC Bitrate Headroom, Hardware OIS + Preview EIS Sync & Anti-Breathing Tap-to-Focus Lock (`HevcLogRecorder.kt`, `Camera2Controller.kt`, `Viewfinder.kt`, `CinemaState.kt`)
+- **High-Motion `150 Mbps` VBR `HEVC Main10` Headroom (`HevcLogRecorder.kt`, `CinemaState.kt`):** Increased target encoding bitrate for `2.5K` / `4K` `60fps` `10-bit` (`HDR10+`, `HLG10`, `PIXEL-LOG`) to **`150 Mbps`** (and `100 Mbps` at `1080p 60fps`) using `MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR` with automatic fallback to hardware default/`CBR` and `4 MB` zero-GC video ring buffers (`VIDEO_POOL_CAPACITY = 16`), eliminating macro-blocking on fine low-light grain, foliage, and fast motion.
+- **Hardware OIS + Cinema Preview EIS Sync (`Camera2Controller.kt`):** Explicitly enabled `CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON` alongside `CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION` (defaulting `StabilizationMode` to `OIS_EIS`) with graceful runtime fallback to `CONTROL_VIDEO_STABILIZATION_MODE_OFF` if unsupported at `60fps`—delivering jitter-free handheld pans without extra FOV crop.
+- **Touch-to-Focus + Anti-Breathing Focus Lock (`Camera2Controller.kt`, `Viewfinder.kt`):** Fixed portrait/landscape/zoom coordinate mapping for `CONTROL_AF_REGIONS` and pinned `tapToFocus` into `FocusMode.LOCKED` (`CONTROL_AF_MODE_AUTO` + `CONTROL_AF_TRIGGER_START`) with `CONTROL_AF_STATE` convergence tracking, a subtle corner-bracket reticle + persistent `"AF LOCKED"` lock pill, and one-tap lock badge or double-tap viewfinder return to `CONTROL_AF_MODE_CONTINUOUS_VIDEO`.
+
+---
+
 ## [v2.4.1] — 2026-11-30
 
 ### Thermal-Optimized `ISP: CINEMA` (`~80%` Fewer Texture Fetches, `1-Tap` Temporal, Daylight Auto-Bypass) (`HlgGlRenderer.kt`)

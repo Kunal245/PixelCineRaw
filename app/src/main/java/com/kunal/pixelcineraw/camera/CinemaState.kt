@@ -37,6 +37,7 @@ data class CinemaState(
     val focusMode: FocusMode = FocusMode.AUTO_CONTINUOUS,
     val focusDistance: Float = 0.0f, // 0.0 = infinity, max = minimumFocusDistance (macro)
     val tapToFocusPoint: Pair<Float, Float>? = null, // Normalized [0, 1] x, y
+    val isAfConverged: Boolean = false,
 
     // White Balance
     val isManualWb: Boolean = false,
@@ -55,7 +56,7 @@ data class CinemaState(
         CustomResolution.FHD_1080P
     ),
     val videoCodec: VideoCodec = VideoCodec.HEVC_10BIT,
-    val targetBitrateMbps: Int = 180, // Default 180 Mbps 10-bit GOP for Tensor G4
+    val targetBitrateMbps: Int = 150, // Default 150 Mbps VBR 10-bit GOP for Tensor G4
     val ispMode: IspMode = IspMode.CINEMA,
     val intraFrameMode: IntraFrameMode = IntraFrameMode.GOP_LONG,
     val encoderChromaBadge: String = "10B 4:2:0 GOP",
@@ -63,9 +64,9 @@ data class CinemaState(
     val colorProfile: ColorProfile = ColorProfile.FLAT_LOG,
     val hdrPipelineStatus: HdrPipelineStatus = HdrPipelineStatus.NONE,
     val recordingFormat: RecordingFormat = RecordingFormat.VIDEO_PRO,
-    val stabilizationMode: StabilizationMode = StabilizationMode.OIS,
+    val stabilizationMode: StabilizationMode = StabilizationMode.OIS_EIS,
     val oisEnabed: Boolean = true,
-    val eisEnabled: Boolean = false,
+    val eisEnabled: Boolean = true,
 
     // Recording Runtime
     val isRecording: Boolean = false,

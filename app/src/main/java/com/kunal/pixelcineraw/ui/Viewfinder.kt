@@ -24,6 +24,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -52,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kunal.pixelcineraw.camera.CinemaViewModel
+import com.kunal.pixelcineraw.camera.FocusMode
 import com.kunal.pixelcineraw.ui.theme.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -271,36 +273,119 @@ fun Viewfinder(
                     }
                 }
                 .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        if (onDismissOverlaysState.value()) {
-                            return@detectTapGestures
-                        }
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (viewModel.state.value.focusMode == FocusMode.LOCKED ||
+                                viewModel.state.value.tapToFocusPoint != null ||
+                                viewModel.state.value.isAeAfLocked
+                            ) {
+                                viewModel.cameraController.unlockFocusToContinuous()
+                                reticleAutoHideJob?.cancel()
+                                tapOffset = null
+                            }
+                        },
+                        onTap = { offset ->
+                            if (onDismissOverlaysState.value()) {
+                                return@detectTapGestures
+                            }
 
-                        val normX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        val normY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
-                        viewModel.cameraController.tapToFocus(normX, normY)
+                            val normX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            val normY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                            viewModel.cameraController.tapToFocus(normX, normY)
 
-                        tapOffset = offset
-                        reticleAutoHideJob?.cancel()
-                        reticleAutoHideJob = coroutineScope.launch {
-                            reticleScale.snapTo(1.28f)
-                            reticleAlpha.snapTo(1.0f)
-                            reticleScale.animateTo(
-                                targetValue = 1.0f,
-                                animationSpec = spring(
-                                    stiffness = Spring.StiffnessMediumLow,
-                                    dampingRatio = 0.82f
+                            tapOffset = offset
+                            reticleAutoHideJob?.cancel()
+                            reticleAutoHideJob = coroutineScope.launch {
+                                reticleScale.snapTo(1.28f)
+                                reticleAlpha.snapTo(1.0f)
+                                reticleScale.animateTo(
+                                    targetValue = 1.0f,
+                                    animationSpec = spring(
+                                        stiffness = Spring.StiffnessMediumLow,
+                                        dampingRatio = 0.82f
+                                    )
                                 )
-                            )
-                            delay(3500L)
-                            reticleAlpha.animateTo(0.0f, tween(350))
-                            tapOffset = null
+                                delay(3500L)
+                                reticleAlpha.animateTo(0.0f, tween(350))
+                                tapOffset = null
+                            }
                         }
-                    }
+                    )
                 }
         ) {
             val maxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
             val maxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val isFocusPinned = state.focusMode == FocusMode.LOCKED && state.tapToFocusPoint != null
+
+            // Subtle pinned-target marker after active reticle fades so user sees where AF is locked without breathing
+            if (tapOffset == null && isFocusPinned) {
+                val pinnedPt = state.tapToFocusPoint!!
+                val pinColor = if (state.isAeAfLocked) CinemaCrimson else CinemaAmber
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val cx = pinnedPt.first * size.width
+                    val cy = pinnedPt.second * size.height
+                    val half = 12.dp.toPx()
+                    val len = 5.dp.toPx()
+                    val sw = 1.25.dp.toPx()
+                    val c = pinColor.copy(alpha = 0.55f)
+                    drawLine(c, Offset(cx - half, cy - half), Offset(cx - half + len, cy - half), sw)
+                    drawLine(c, Offset(cx - half, cy - half), Offset(cx - half, cy - half + len), sw)
+                    drawLine(c, Offset(cx + half, cy - half), Offset(cx + half - len, cy - half), sw)
+                    drawLine(c, Offset(cx + half, cy - half), Offset(cx + half, cy - half + len), sw)
+                    drawLine(c, Offset(cx - half, cy + half), Offset(cx - half + len, cy + half), sw)
+                    drawLine(c, Offset(cx - half, cy + half), Offset(cx - half, cy + half - len), sw)
+                    drawLine(c, Offset(cx + half, cy + half), Offset(cx + half - len, cy + half), sw)
+                    drawLine(c, Offset(cx + half, cy + half), Offset(cx + half, cy + half - len), sw)
+                    drawCircle(c, radius = 1.8.dp.toPx(), center = Offset(cx, cy))
+                }
+            }
+
+            // Subtle AF Lock indicator pill (tapping returns smoothly to CONTINUOUS_VIDEO)
+            if (isFocusPinned || state.isAeAfLocked) {
+                val badgeColor = if (state.isAeAfLocked) CinemaCrimson else CinemaAmber
+                val badgeText = when {
+                    state.isAeAfLocked -> "AE/AF LOCKED"
+                    state.isAfConverged -> "AF LOCKED"
+                    else -> "AF PINNED"
+                }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                        .drawBehind {
+                            val r = CornerRadius(12.dp.toPx())
+                            drawRoundRect(color = CinemaCapsuleBg, cornerRadius = r)
+                            drawRoundRect(
+                                color = badgeColor.copy(alpha = 0.72f),
+                                cornerRadius = r,
+                                style = Stroke(0.6.dp.toPx())
+                            )
+                        }
+                        .clickable {
+                            reticleAutoHideJob?.cancel()
+                            tapOffset = null
+                            viewModel.cameraController.unlockFocusToContinuous()
+                        }
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Unlock Focus to Continuous AF",
+                        tint = badgeColor,
+                        modifier = Modifier.size(10.dp)
+                    )
+                    Text(
+                        text = badgeText,
+                        color = CinemaWhite,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.04.sp
+                    )
+                }
+            }
 
             tapOffset?.let { offset ->
                 val density = LocalDensity.current
@@ -403,7 +488,7 @@ fun Viewfinder(
                         )
                     }
 
-                    // 3. Quick AE/AF LOCK Pill above bracket
+                    // 3. Quick AF / AE+AF LOCK Pill above bracket
                     val offset30 = with(density) { 30.dp.toPx() }
                     val offset54 = with(density) { 54.dp.toPx() }
                     val lockX = (offset.x - offset30).coerceIn(10f, maxWidthPx - with(density) { 86.dp.toPx() })
@@ -423,11 +508,23 @@ fun Viewfinder(
                                     style = Stroke(0.5.dp.toPx())
                                 )
                             }
-                            .clickable { viewModel.cameraController.toggleAeAfLock() }
+                            .clickable {
+                                if (state.focusMode == FocusMode.LOCKED && !state.isAeAfLocked) {
+                                    reticleAutoHideJob?.cancel()
+                                    tapOffset = null
+                                    viewModel.cameraController.unlockFocusToContinuous()
+                                } else {
+                                    viewModel.cameraController.toggleAeAfLock()
+                                }
+                            }
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = if (state.isAeAfLocked) "AE/AF LOCKED" else "LOCK AE/AF",
+                            text = when {
+                                state.isAeAfLocked -> "AE/AF LOCKED"
+                                state.focusMode == FocusMode.LOCKED -> if (state.isAfConverged) "AF LOCKED ✕" else "AF SCANNING"
+                                else -> "LOCK AE/AF"
+                            },
                             color = CinemaWhite,
                             fontSize = 8.sp,
                             fontWeight = FontWeight.Black,

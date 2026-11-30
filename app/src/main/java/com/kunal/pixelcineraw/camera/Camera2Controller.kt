@@ -84,6 +84,10 @@ class Camera2Controller(
     // HLG Fallback & OpenGL ES BT.2020 Render Pipeline (Lazily instantiated for HLG10)
     private var hardwareHlgFallback = false
     @Volatile
+    private var previewStabFallback = false
+    @Volatile
+    private var logNextCaptureStab = false
+    @Volatile
     private var activeSessionDynamicRangeProfile: Long = DynamicRangeProfiles.STANDARD
     private var hlgGlRenderer: HlgGlRenderer? = null
     var onFirstEncoderFrame: ((Long) -> Unit)? = null
@@ -771,6 +775,12 @@ class Camera2Controller(
                             cameraHandler?.post {
                                 startCaptureSession(forceStandardFallback = true, onConfigured = onConfigured)
                             }
+                        } else if (!previewStabFallback && _state.value.stabilizationMode == StabilizationMode.OIS_EIS) {
+                            Log.w(TAG, "CaptureSession failed with Preview EIS at ${_state.value.targetFps}fps; falling back to OIS + EIS OFF")
+                            previewStabFallback = true
+                            cameraHandler?.post {
+                                startCaptureSession(forceStandardFallback = forceStandardFallback, onConfigured = onConfigured)
+                            }
                         }
                     }
                 }
@@ -872,8 +882,21 @@ class Camera2Controller(
             applySensorParameters(builder, spec, stateVal)
 
             previewRequestBuilder = builder
+            logNextCaptureStab = true
 
-            session.setRepeatingRequest(builder.build(), captureCallback, handler)
+            try {
+                session.setRepeatingRequest(builder.build(), captureCallback, handler)
+            } catch (e: IllegalArgumentException) {
+                if (!previewStabFallback && stateVal.stabilizationMode == StabilizationMode.OIS_EIS) {
+                    Log.w(TAG, "CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION rejected at ${stateVal.targetFps}fps; falling back to OFF", e)
+                    previewStabFallback = true
+                    applySensorParameters(builder, spec, stateVal)
+                    previewRequestBuilder = builder
+                    session.setRepeatingRequest(builder.build(), captureCallback, handler)
+                } else {
+                    throw e
+                }
+            }
             lastAppliedZoomRatio = stateVal.zoomRatio
             smoothedZoomRatio = stateVal.zoomRatio
             pendingZoomRatio.set(stateVal.zoomRatio)
@@ -1046,11 +1069,14 @@ class Camera2Controller(
             builder.set(CaptureRequest.FLASH_MODE, flashMode)
         }
 
-        // 3. Manual Focus / Tap to Focus
+        // 3. Manual Focus / Anti-Breathing Tap-to-Focus Lock / Continuous AF
         when {
-            state.isAeAfLocked -> {
+            state.isAeAfLocked || state.focusMode == FocusMode.LOCKED -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                activeTapMeteringRect?.let { rect ->
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                }
             }
             state.focusMode == FocusMode.MANUAL -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -1059,6 +1085,7 @@ class Camera2Controller(
             }
             state.focusMode == FocusMode.AUTO_CONTINUOUS -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             }
             else -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
@@ -1080,7 +1107,7 @@ class Camera2Controller(
             }
         }
 
-        // 5. Optical & Electronic Stabilization (OFF / OIS / OIS+EIS)
+        // 5. Hardware OIS + Cinema Preview EIS Sync (OFF / OIS / OIS+PREVIEW_EIS with graceful OFF fallback)
         when (state.stabilizationMode) {
             StabilizationMode.OFF -> {
                 if (spec.supportsOis) {
@@ -1098,10 +1125,11 @@ class Camera2Controller(
                 if (spec.supportsOis) {
                     builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 }
-                val eisMode = if (spec.supportsPreviewStabilization && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val eisMode = if (!previewStabFallback &&
+                    spec.supportsPreviewStabilization &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ) {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                } else if (spec.supportsEis) {
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 } else {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                 }
@@ -1221,6 +1249,24 @@ class Camera2Controller(
             lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             lastColorGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+
+            if (logNextCaptureStab) {
+                logNextCaptureStab = false
+                val oisActual = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                val eisActual = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                val afActual = result.get(CaptureResult.CONTROL_AF_MODE)
+                Log.i(TAG, "Hardware CaptureResult: OIS=$oisActual, EIS=$eisActual (mode=${_state.value.stabilizationMode}, fps=${_state.value.targetFps}), AF=$afActual")
+            }
+
+            // Track AF lock convergence for tap-to-focus anti-breathing lock feedback
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            if (afState != null && (_state.value.focusMode == FocusMode.LOCKED || _state.value.isAeAfLocked)) {
+                val converged = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                if (converged != _state.value.isAfConverged) {
+                    _state.update { it.copy(isAfConverged = converged) }
+                }
+            }
 
             val frameTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP)
             if (lastIso != null) {
@@ -1977,12 +2023,50 @@ class Camera2Controller(
     }
 
     /**
-     * Resets any active tap-to-meter / tap-to-focus lock back to the active AE metering mode.
+     * Unlocks anti-breathing tap-to-focus (and AE/AF lock if engaged) smoothly back to
+     * CONTROL_AF_MODE_CONTINUOUS_VIDEO.
+     */
+    fun unlockFocusToContinuous() {
+        activeTapMeteringRect = null
+        _state.update {
+            it.copy(
+                tapToFocusPoint = null,
+                focusMode = FocusMode.AUTO_CONTINUOUS,
+                isAfConverged = false,
+                isAeAfLocked = false
+            )
+        }
+        persistState()
+        val session = captureSession
+        val builder = previewRequestBuilder
+        val handler = cameraHandler
+        if (session != null && builder != null && handler != null) {
+            handler.post {
+                try {
+                    val spec = _state.value.currentSensorSpec
+                    if (spec != null) {
+                        val fullRect = MeteringRectangle(spec.activeArraySize, MeteringRectangle.METERING_WEIGHT_DONT_CARE)
+                        builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(fullRect))
+                    }
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                    session.capture(builder.build(), null, handler)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                    createAndSetRepeatingRequest()
+                    Log.i(TAG, "Returned AF smoothly to CONTROL_AF_MODE_CONTINUOUS_VIDEO")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error unlocking focus to CONTINUOUS_VIDEO, recreating repeating request", e)
+                    createAndSetRepeatingRequest()
+                }
+            }
+        }
+    }
+
+    /**
+     * Resets any active tap-to-meter / tap-to-focus lock back to continuous AF & active AE metering.
      */
     fun resetTapToFocus() {
-        activeTapMeteringRect = null
-        _state.update { it.copy(tapToFocusPoint = null) }
-        cameraHandler?.post { applyHardwareParametersRamping(force = true) }
+        unlockFocusToContinuous()
     }
 
     /**
@@ -1993,10 +2077,13 @@ class Camera2Controller(
         val maxDiopters = max(0.1f, spec?.minimumFocusDistance ?: 10.0f)
         val clampedDist = distance.coerceIn(0.0f, maxDiopters)
 
+        activeTapMeteringRect = null
         _state.update {
             it.copy(
                 focusMode = FocusMode.MANUAL,
-                focusDistance = clampedDist
+                focusDistance = clampedDist,
+                tapToFocusPoint = null,
+                isAfConverged = false
             )
         }
         pendingFocusDistance.set(clampedDist)
@@ -2012,16 +2099,21 @@ class Camera2Controller(
     }
 
     fun setFocusMode(mode: FocusMode) {
+        if (mode == FocusMode.AUTO_CONTINUOUS) {
+            unlockFocusToContinuous()
+            return
+        }
         _state.update { it.copy(focusMode = mode) }
         persistState()
         createAndSetRepeatingRequest()
     }
 
     /**
-     * User Action: Tap-to-Focus
-     * Converts normalized [0, 1] preview touch coordinates to Camera2 MeteringRectangle,
-     * transforming accurately for SENSOR_ORIENTATION (90°/270° landscape), video aspect ratio
-     * sensor crop, and active hardware zoom ratio.
+     * User Action: Tap-to-Focus + Anti-Breathing Focus Lock.
+     * Converts normalized [0, 1] preview touch coordinates to Camera2 MeteringRectangle
+     * across ROTATION_0 (portrait), ROTATION_90, ROTATION_180, ROTATION_270, video aspect crop,
+     * and active hardware zoom ratio, then triggers CONTROL_AF_MODE_AUTO + START so focus
+     * converges on the subject and stays pinned without mid-shot continuous-AF breathing.
      */
     fun tapToFocus(normX: Float, normY: Float) {
         val spec = _state.value.currentSensorSpec ?: return
@@ -2033,20 +2125,33 @@ class Camera2Controller(
         val clampedNormX = normX.coerceIn(0f, 1f)
         val clampedNormY = normY.coerceIn(0f, 1f)
 
-        // Account for display rotation in landscape (ROTATION_90 vs ROTATION_270)
+        // Transform screen-space [normX, normY] into landscape sensor normalized [u, v]
         val displayRot = getDisplayRotation()
-        val (u, v) = if (displayRot == Surface.ROTATION_270) {
-            Pair(1.0f - clampedNormX, 1.0f - clampedNormY)
-        } else {
-            Pair(clampedNormX, clampedNormY)
+        val (u, v) = when (displayRot) {
+            Surface.ROTATION_0 -> Pair(
+                clampedNormY,
+                if (spec.isFrontCamera) clampedNormX else 1.0f - clampedNormX
+            )
+            Surface.ROTATION_180 -> Pair(
+                1.0f - clampedNormY,
+                if (spec.isFrontCamera) 1.0f - clampedNormX else clampedNormX
+            )
+            Surface.ROTATION_270 -> Pair(
+                if (spec.isFrontCamera) clampedNormX else 1.0f - clampedNormX,
+                1.0f - clampedNormY
+            )
+            else -> Pair(
+                if (spec.isFrontCamera) 1.0f - clampedNormX else clampedNormX,
+                clampedNormY
+            )
         }
 
-        // Active sensor array dimensions
+        // Active sensor array dimensions (always landscape)
         val wa = activeArray.width().toFloat()
         val ha = activeArray.height().toFloat()
         val sensorAspect = wa / ha
 
-        // Video stream aspect ratio
+        // Video stream aspect ratio (always landscape)
         val vRes = _state.value.videoResolution
         val resW = maxOf(vRes.width, vRes.height).toFloat()
         val resH = minOf(vRes.width, vRes.height).toFloat()
@@ -2055,13 +2160,11 @@ class Camera2Controller(
         // Aspect-ratio crop mapping from video viewport to sensor active array
         val (xBase, yBase) = when {
             videoAspect > sensorAspect -> {
-                // Video is wider than sensor: full width used, top/bottom cropped
                 val hVisible = wa / videoAspect
                 val yOffset = (ha - hVisible) / 2.0f
                 Pair(u * wa, yOffset + v * hVisible)
             }
             videoAspect < sensorAspect -> {
-                // Video is narrower than sensor: full height used, left/right cropped
                 val wVisible = ha * videoAspect
                 val xOffset = (wa - wVisible) / 2.0f
                 Pair(xOffset + u * wVisible, v * ha)
@@ -2101,26 +2204,41 @@ class Camera2Controller(
         _state.update {
             it.copy(
                 tapToFocusPoint = Pair(clampedNormX, clampedNormY),
-                focusMode = FocusMode.AUTO_CONTINUOUS
+                focusMode = FocusMode.LOCKED,
+                isAfConverged = false
             )
         }
 
-        try {
-            builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
-            builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+        val stateSnapshot = _state.value
+        val useHardwareAe = !stateSnapshot.isManualExposure || stateSnapshot.isAutoIso
+        handler.post {
+            try {
+                // Cancel any prior AF scan before locking onto the new region
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+                if (useHardwareAe) {
+                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+                }
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                session.capture(builder.build(), null, handler)
 
-            session.capture(builder.build(), null, handler)
+                // Start single-shot AF lock scan on target region (pins focus, zero mid-shot breathing)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                if (useHardwareAe) {
+                    builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                }
+                session.capture(builder.build(), captureCallback, handler)
 
-            // Reset triggers to IDLE
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
-            session.setRepeatingRequest(builder.build(), captureCallback, handler)
-            Log.d(TAG, "Triggered tap-to-focus at sensor ($sensorXInt, $sensorYInt), zoom=$targetHardwareZoom")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed tap-to-focus trigger", e)
+                // Keep CONTROL_AF_MODE_AUTO + IDLE on repeating request so focus stays locked!
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                if (useHardwareAe) {
+                    builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                }
+                session.setRepeatingRequest(builder.build(), captureCallback, handler)
+                Log.i(TAG, "Triggered tap-to-focus lock at sensor ($sensorXInt, $sensorYInt), rot=$displayRot, zoom=$targetHardwareZoom")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed tap-to-focus trigger", e)
+            }
         }
     }
 
@@ -2160,6 +2278,7 @@ class Camera2Controller(
      * User Action: Target FPS (24, 30, 60)
      */
     fun setTargetFps(fps: Int) {
+        previewStabFallback = false
         _state.update {
             val newShutterNs = if (it.shutterUnit == ShutterUnit.ANGLE) {
                 ColorMath.shutterAngleToNanos(it.shutterAngle, fps)
@@ -2220,6 +2339,7 @@ class Camera2Controller(
      * User Action: Stabilization (OFF / OIS / OIS+EIS)
      */
     fun setStabilizationMode(mode: StabilizationMode) {
+        previewStabFallback = false
         _state.update {
             it.copy(
                 stabilizationMode = mode,

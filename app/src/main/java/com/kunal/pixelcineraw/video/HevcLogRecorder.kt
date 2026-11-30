@@ -47,8 +47,8 @@ class HevcLogRecorder(
     companion object {
         private const val TAG = "HevcLogRecorder"
         const val HEVC_PROFILE_MAIN_422_10 = 0x4000 // Android framework HEVC 10-bit 4:2:2 profile constant
-        private const val VIDEO_POOL_CAPACITY = 20
-        private const val VIDEO_BUFFER_SIZE = 2 * 1024 * 1024
+        private const val VIDEO_POOL_CAPACITY = 16
+        private const val VIDEO_BUFFER_SIZE = 4 * 1024 * 1024
         private const val AUDIO_POOL_CAPACITY = 32
         private const val AUDIO_BUFFER_SIZE = 8 * 1024
         private const val PCM_POOL_CAPACITY = 32
@@ -394,16 +394,25 @@ class HevcLogRecorder(
         val targetMime = if (isHdr) MediaFormat.MIMETYPE_VIDEO_HEVC else codec.mimeType
 
         val isAllIntra = intraFrameMode == IntraFrameMode.ALL_INTRA
-        // Default GOP: 180 Mbps for 4K (>= 2160p) and 120 Mbps for 1080p/2.5K
-        // Keyframe interval = 1s, Realtime priority = 0, eliminating 8x8 macroblock sky noise
-        val is4k = width >= 3840 || height >= 2160 || maxOf(width, height) >= 3800
-        val defaultBitrate = if (is4k) 180_000_000 else 120_000_000
+        val is10BitCinema = isHdr || codec.is10Bit || colorProfile == ColorProfile.FLAT_LOG
+        val is25KOr4K = width >= 2560 || height >= 1440
+        // 150 Mbps VBR headroom for 2.5K / 4K 60fps 10-bit (100 Mbps at 1080p 60fps 10-bit)
+        val recommendedHighMotionBps = if (is25KOr4K) 150_000_000 else 100_000_000
+        val defaultBitrate = if (is10BitCinema && fps >= 50) {
+            recommendedHighMotionBps
+        } else if (is25KOr4K) {
+            150_000_000
+        } else {
+            100_000_000
+        }
+
         val targetBitrate = if (bitrateMbps > 0) {
-            val bps = bitrateMbps * 1_000_000
+            val rawBps = bitrateMbps * 1_000_000
+            val bps = if (is10BitCinema && fps >= 50) maxOf(rawBps, recommendedHighMotionBps) else rawBps
             if (isAllIntra) {
                 bps.coerceIn(80_000_000, 280_000_000)
             } else {
-                bps.coerceIn(40_000_000, 220_000_000)
+                bps.coerceIn(40_000_000, 240_000_000)
             }
         } else {
             defaultBitrate
@@ -429,10 +438,17 @@ class HevcLogRecorder(
         }
 
         val bitrateAttempts = if (isAllIntra) {
-            listOf(targetBitrate, 180_000_000, 140_000_000, 120_000_000)
+            listOf(targetBitrate, 180_000_000, 150_000_000, 120_000_000)
         } else {
-            listOf(targetBitrate, defaultBitrate, 140_000_000, 120_000_000, 100_000_000)
+            listOf(targetBitrate, defaultBitrate, 150_000_000, 120_000_000, 100_000_000)
         }.distinct()
+
+        // Prefer BITRATE_MODE_VBR for macroblock-free grain & foliage headroom, falling back cleanly to default/CBR
+        val bitrateModeCandidates: List<Int?> = listOf(
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+            null,
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        )
 
         var configured = false
         var lastEx: Exception? = null
@@ -447,25 +463,33 @@ class HevcLogRecorder(
                 val staticInfoAttempts = if (isHdr) listOf(true, false) else listOf(false)
                 for (colorRange in rangesToTry) {
                     for (includeStaticInfo in staticInfoAttempts) {
-                        try {
-                            val videoFormat = createVideoFormat(
-                                targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode, colorRange, includeStaticInfo
-                            )
-                            val encoder = MediaCodec.createEncoderByType(targetMime)
+                        for (bitrateMode in bitrateModeCandidates) {
+                            try {
+                                val videoFormat = createVideoFormat(
+                                    targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode, colorRange, includeStaticInfo, bitrateMode
+                                )
+                                val encoder = MediaCodec.createEncoderByType(targetMime)
 
-                            // Asynchronous Callback Mode: MUST be called before configure()
-                            encoder.setCallback(createVideoCallback(), videoHandler)
-                            encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                            inputSurface = encoder.createInputSurface()
-                            videoEncoder = encoder
-                            configured = true
-                            Log.i(TAG, "Configured async video encoder: $targetMime, ${width}x${height}, ${fps}fps, ${b / 1_000_000}Mbps, prof=0x${Integer.toHexString(prof)}, range=$colorRange, hdrStaticInfo=$includeStaticInfo, iFrameInt=$iFrameInterval")
-                            break
-                        } catch (e: Exception) {
-                            lastEx = e
-                            videoEncoder?.release()
-                            videoEncoder = null
+                                // Asynchronous Callback Mode: MUST be called before configure()
+                                encoder.setCallback(createVideoCallback(), videoHandler)
+                                encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                                inputSurface = encoder.createInputSurface()
+                                videoEncoder = encoder
+                                configured = true
+                                val modeLabel = when (bitrateMode) {
+                                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR -> "VBR"
+                                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR -> "CBR"
+                                    else -> "DEFAULT"
+                                }
+                                Log.i(TAG, "Configured async video encoder: $targetMime, ${width}x${height}, ${fps}fps, ${b / 1_000_000}Mbps ($modeLabel), prof=0x${Integer.toHexString(prof)}, range=$colorRange, hdrStaticInfo=$includeStaticInfo, iFrameInt=$iFrameInterval")
+                                break
+                            } catch (e: Exception) {
+                                lastEx = e
+                                videoEncoder?.release()
+                                videoEncoder = null
+                            }
                         }
+                        if (configured) break
                     }
                     if (configured) break
                 }
@@ -706,7 +730,8 @@ class HevcLogRecorder(
         colorProfile: ColorProfile,
         intraFrameMode: IntraFrameMode,
         colorRange: Int = MediaFormat.COLOR_RANGE_FULL,
-        includeHdrStaticInfo: Boolean = true
+        includeHdrStaticInfo: Boolean = true,
+        bitrateMode: Int? = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -716,7 +741,9 @@ class HevcLogRecorder(
             setInteger(MediaFormat.KEY_PRIORITY, 0) // 0 = Realtime priority, prevents Tensor G4 from downclocking
             setInteger(MediaFormat.KEY_OPERATING_RATE, fps) // Exact native clock rate without over-volting Exynos MFC
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            if (intraFrameMode == IntraFrameMode.ALL_INTRA) {
+            if (bitrateMode != null) {
+                setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+            } else if (intraFrameMode == IntraFrameMode.ALL_INTRA) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             }
 

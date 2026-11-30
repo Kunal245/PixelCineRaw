@@ -129,9 +129,10 @@ class CameraSettingsRepository(context: Context) {
             val wbKelvin = prefs.getInt(KEY_WB_KELVIN, defaultState.wbKelvin)
             val wbTint = prefs.getInt(KEY_WB_TINT, defaultState.wbTint)
 
-            val focusMode = prefs.getString(KEY_FOCUS_MODE, null)?.let { name ->
+            val loadedFocusMode = prefs.getString(KEY_FOCUS_MODE, null)?.let { name ->
                 try { FocusMode.valueOf(name) } catch (_: Exception) { null }
             } ?: defaultState.focusMode
+            val focusMode = if (loadedFocusMode == FocusMode.LOCKED) FocusMode.AUTO_CONTINUOUS else loadedFocusMode
 
             val focusDistance = prefs.getFloat(KEY_FOCUS_DISTANCE, defaultState.focusDistance)
 
