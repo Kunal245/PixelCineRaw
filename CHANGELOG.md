@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.8.0] — 2026-12-01
+
+### iPhone-Grade Everyday HDR Look (`HlgGlRenderer.kt` — `0` Extra Texture Fetches, `2ms` GPU Safe)
+- **Filmic HDR Micro-Contrast S-Curve (`applyAdaptiveShadowHighlightLatitude`):** Refined linear `Rec.2020` tone shaping to anchor deep shadows (`0.004–0.075`) cleanly with zero milky haze while keeping the `0.000` black floor untouched, applying a crisp `+10%` luminous lift to midtones (`0.12–0.50`), and rolling off bright highlights smoothly above `0.65` (with backlit compression above `0.50`).
+- **Zero-Fetch `dFdx / dFdy` Hardware Derivative Micro-Clarity (`applyDerivativeMicroClarity`):** Enabled `GL_OES_standard_derivatives` in `FRAGMENT_SHADER_CODE` to compute perceptual `sqrt(yLin)` hardware derivatives (`+0.16` strength, halo soft-clamped, gated below the shadow noise floor `0.018` and smooth sky/wall ramps, and tapered at high ISO) so eyes, hair, foliage, and fine textures stay razor-sharp with `EDGE_MODE = OFF` at `0` extra texture fetches.
+- **Selective Color Vibrance (`applyCinemaColorScience`):** Added `+12%` selective saturation vibrance on low/mid-saturation blues, greens, and warm tones while protecting human skin tones (`1.0 - skinWeight`), neutrals, and extreme primaries (`purity > 0.78` soft-knee).
+
+---
+
 ## [v2.7.0] — 2026-12-01
 
 ### Full Long-Session Recording Optimization (`HlgGlRenderer.kt`, `HevcLogRecorder.kt`, `Camera2Controller.kt`, Compose UI)

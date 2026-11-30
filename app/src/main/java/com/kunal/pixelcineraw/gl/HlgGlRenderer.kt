@@ -125,6 +125,7 @@ void main() {
 
         private const val FRAGMENT_SHADER_CODE = """
 #extension GL_OES_EGL_image_external : require
+#extension GL_OES_standard_derivatives : enable
 precision highp float;
 
 uniform samplerExternalOES sTexture;
@@ -420,9 +421,10 @@ float decodeScalarLumaToLinearBt2020(float yIn, int inputMode, int targetIsPq, f
     }
 }
 
-// Adaptive Shadow-Highlight Latitude in linear Rec.2020 space (0 extra texture fetches):
-// 1. Smooth logarithmic mid-shadow lift (+12% peak between 0.015 and 0.18) that never lifts 0.000 black floor
-// 2. Smooth backlit highlight compression (yLocal > 0.45) before the 800 -> 1000 nit soft-knee
+// Filmic HDR Micro-Contrast S-Curve & Adaptive Latitude in linear Rec.2020 space (0 extra texture fetches):
+// 1. Anchors deep shadows (0.004 -> 0.075) for rich inky blacks with zero milky haze (0.000 untouched)
+// 2. Luminous midtone lift (+10% across 0.12 -> 0.50) for 3D HDR depth
+// 3. Smooth highlight shoulder (> 0.65) + backlit latitude compression (yLocal > 0.50) before 800->1000 nit knee
 vec3 applyAdaptiveShadowHighlightLatitude(vec3 rec2020, float yLocal) {
     float yLin = dot(rec2020, LUMA_2020);
     if (yLin <= 1e-6) {
@@ -431,28 +433,66 @@ vec3 applyAdaptiveShadowHighlightLatitude(vec3 rec2020, float yLocal) {
 
     float yOut = yLin;
 
-    // 1. Logarithmic deep mid-shadow toe lift (0.015 -> 0.18, +12% peak; 0.000 & subFloorNeutral untouched)
-    if (yLin > 0.015 && yLin < 0.18) {
-        float logNorm = log2(1.0 + (yLin - 0.015) * 32.0) / log2(1.0 + (0.18 - 0.015) * 32.0);
-        float t = clamp(logNorm, 0.0, 1.0);
-        float toeWeight = smoothstep(0.0, 0.38, t) * (1.0 - smoothstep(0.38, 1.0, t));
-        yOut = yLin * (1.0 + 0.12 * toeWeight);
+    if (yLin <= 0.65) {
+        // Deep shadow anchor (0.004 -> 0.075): suppresses milky shadow haze while keeping 0.000 untouched
+        float shadowAnchor = smoothstep(0.004, 0.022, yLin) * (1.0 - smoothstep(0.032, 0.075, yLin));
+        // Luminous midtone lift (0.12 -> 0.50, +10% peak)
+        float midLift = smoothstep(0.075, 0.20, yLin) * (1.0 - smoothstep(0.42, 0.65, yLin));
+        yOut = yLin * (1.0 - 0.10 * shadowAnchor + 0.10 * midLift);
+    } else {
+        // C1-continuous smooth highlight roll-off above 0.65
+        float overHi = yLin - 0.65;
+        yOut = 0.65 + overHi / (1.0 + overHi * 0.35);
     }
 
-    // 2. Backlit highlight latitude compression (yLocal > 0.45) prior to 800 -> 1000 nit soft-knee
-    if (yLocal > 0.45 && yLin > 0.45) {
-        float backlitMask = smoothstep(0.45, 0.78, yLocal);
-        float over = yLin - 0.45;
-        float compressedY = 0.45 + over / (1.0 + over * 0.45);
-        yOut = mix(yLin, compressedY, backlitMask);
+    // Gentle backlit highlight compression for bright backgrounds (yLocal > 0.50)
+    if (yLocal > 0.50 && yOut > 0.50) {
+        float backlitMask = smoothstep(0.50, 0.80, yLocal);
+        float over = yOut - 0.50;
+        float compressedY = 0.50 + over / (1.0 + over * 0.35);
+        yOut = mix(yOut, compressedY, backlitMask);
     }
 
     return max(vec3(0.0), rec2020 * (yOut / yLin));
 }
 
+// Zero-texture-fetch Hardware Derivative Micro-Clarity (dFdx / dFdy) in linear Rec.2020 space:
+// Computes perceptual sqrt(yLin) derivatives unconditionally across 2x2 pixel quads,
+// soft-clamps against halos, and gates below the shadow noise floor & smooth gradient ramps.
+vec3 applyDerivativeMicroClarity(vec3 rec2020, vec2 fragCoord, int iso, int maxIso) {
+    float yLin = dot(rec2020, LUMA_2020);
+    float yPerc = sqrt(max(yLin, 0.0));
+#ifdef GL_OES_standard_derivatives
+    float dx = dFdx(yPerc);
+    float dy = dFdy(yPerc);
+    if (yLin <= 0.018) {
+        return rec2020;
+    }
+
+    float grad = length(vec2(dx, dy));
+    // Gate out smooth sky/wall ramps (grad < 0.008) and extreme high-contrast silhouettes (grad > 0.42)
+    float edgeGate = smoothstep(0.008, 0.035, grad) * (1.0 - smoothstep(0.18, 0.42, grad));
+    float lumaGate = smoothstep(0.018, 0.065, yLin);
+    float isoNorm = float(iso) / max(float(maxIso), 800.0);
+    float isoClarityScale = 1.0 - 0.55 * smoothstep(0.25, 0.85, isoNorm);
+
+    float qx = (mod(floor(fragCoord.x), 2.0) < 0.5) ? -1.0 : 1.0;
+    float qy = (mod(floor(fragCoord.y), 2.0) < 0.5) ? -1.0 : 1.0;
+    float rawDetail = 0.16 * (qx * dx + qy * dy);
+    // Soft-clamp against overshoot halos
+    float clampedDetail = rawDetail / (1.0 + abs(rawDetail) * 20.0);
+    float ySharpPerc = max(0.0, yPerc + clampedDetail * edgeGate * lumaGate * isoClarityScale);
+    float ySharpLin = ySharpPerc * ySharpPerc;
+    return max(vec3(0.0), rec2020 * (ySharpLin / max(yLin, 1e-6)));
+#else
+    return rec2020;
+#endif
+}
+
 // Cinema Color Science in linear Rec.2020 space (prior to PQ / HLG / PIXEL-LOG OETF encoding):
 // 1. Hue-Selective Skin-Tone Protection (natural flesh vector via atan(b - g, r - g))
-// 2. Deep-Color Gamut Soft-Compression on extreme Rec.2020 primaries (neon, tail-lights, blue LEDs)
+// 2. Selective Color Vibrance (+12% on low/mid-sat skies/foliage/warm tones, skin & extreme sat untouched)
+// 3. Deep-Color Gamut Soft-Compression on extreme Rec.2020 primaries (neon, tail-lights, blue LEDs)
 vec3 applyCinemaColorScience(vec3 rec2020) {
     float y = dot(rec2020, LUMA_2020);
     if (y <= 0.015) {
@@ -460,6 +500,7 @@ vec3 applyCinemaColorScience(vec3 rec2020) {
     }
 
     vec3 outRgb = rec2020;
+    float skinWeight = 0.0;
 
     // 1. Hue-Selective Skin-Tone Protection
     float dx = outRgb.r - outRgb.g;
@@ -476,7 +517,7 @@ vec3 applyCinemaColorScience(vec3 rec2020) {
         float hueMask = 1.0 - smoothstep(0.18, 0.58, hueDist);
         float lumaMask = smoothstep(0.015, 0.055, y) * (1.0 - smoothstep(0.75, 1.15, y));
         float satMask = smoothstep(0.08, 0.25, relSat) * (1.0 - smoothstep(1.25, 1.85, relSat));
-        float skinWeight = hueMask * lumaMask * satMask;
+        skinWeight = hueMask * lumaMask * satMask;
 
         if (skinWeight > 1e-4) {
             float rad = length(vec2(dx, dy));
@@ -495,7 +536,19 @@ vec3 applyCinemaColorScience(vec3 rec2020) {
         }
     }
 
-    // 2. Deep-Color Gamut Soft-Compression (smooth Rec.2020 gamut knee on extreme primaries)
+    // 2. Selective Color Vibrance (+12% on low/mid-saturation blues, greens, warm tones; skin & high-sat untouched)
+    float maxV = max(outRgb.r, max(outRgb.g, outRgb.b));
+    float minV = min(outRgb.r, min(outRgb.g, outRgb.b));
+    if (maxV > 1e-4) {
+        float satV = (maxV - minV) / maxV;
+        float vibranceMask = smoothstep(0.05, 0.20, satV) * (1.0 - smoothstep(0.45, 0.78, satV));
+        float yClean = smoothstep(0.025, 0.08, y);
+        float vibranceBoost = 1.0 + 0.12 * vibranceMask * (1.0 - skinWeight) * yClean;
+        float yCurrV = dot(outRgb, LUMA_2020);
+        outRgb = max(vec3(0.0), mix(vec3(yCurrV), outRgb, vibranceBoost));
+    }
+
+    // 3. Deep-Color Gamut Soft-Compression (smooth Rec.2020 gamut knee on extreme primaries)
     float maxP = max(outRgb.r, max(outRgb.g, outRgb.b));
     float minP = min(outRgb.r, min(outRgb.g, outRgb.b));
     if (maxP > 1e-4) {
@@ -556,13 +609,14 @@ void main() {
     }
 
     if (uColorMode == 2) {
-        // HLG / BT.2020 Mode: decode -> Cinema Latitude & Color Science -> Rec.2020 Soft-Knee -> HLG OETF -> 10-bit dither
+        // HLG / BT.2020 Mode: decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> Soft-Knee -> HLG OETF -> 10-bit dither
         vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
                 ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, uExposureTrim)
                 : dot(rec2020, LUMA_2020);
             rec2020 = applyAdaptiveShadowHighlightLatitude(rec2020, yLocal);
+            rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
             rec2020 = applyCinemaColorScience(rec2020);
         }
         rec2020 = applyHdrPhotographicHighlightRollOff(rec2020);
@@ -570,13 +624,14 @@ void main() {
         hlgRgb = clamp(applyTriangularIgnDither(hlgRgb, gl_FragCoord.xy, 0.5 / 1023.0), 0.0, 1.0);
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
-        // HDR10+ (SMPTE ST.2084 PQ): decode -> Cinema Latitude & Color Science -> 800->1000 nit Soft-Knee -> PQ OETF -> 10-bit dither
+        // HDR10+ (SMPTE ST.2084 PQ): decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> 800->1000 nit Soft-Knee -> PQ OETF -> 10-bit dither
         vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, uExposureTrim);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
                 ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 1, uExposureTrim)
                 : dot(rec2020, LUMA_2020);
             rec2020 = applyAdaptiveShadowHighlightLatitude(rec2020, yLocal);
+            rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
             rec2020 = applyCinemaColorScience(rec2020);
         }
         rec2020 = applyHdrPhotographicHighlightRollOff(rec2020);
@@ -593,6 +648,7 @@ void main() {
                     ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, 1.0)
                     : dot(lin2020, LUMA_2020);
                 lin2020 = applyAdaptiveShadowHighlightLatitude(lin2020, yLocal);
+                lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                 lin2020 = applyCinemaColorScience(lin2020);
             }
             vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
@@ -600,6 +656,7 @@ void main() {
         } else if (uCinemaIsp == 1) {
             vec3 lin709 = pow(max(vec3(0.0), color), vec3(2.2));
             vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
+            lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
             lin2020 = applyCinemaColorScience(lin2020);
             lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
             logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
@@ -616,6 +673,7 @@ void main() {
         if (uInputRangeMode > 0) {
             vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim);
             if (uCinemaIsp == 1) {
+                lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                 lin2020 = applyCinemaColorScience(lin2020);
             }
             vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
@@ -625,6 +683,7 @@ void main() {
         } else if (uCinemaIsp == 1) {
             vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2));
             vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
+            lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
             lin2020 = applyCinemaColorScience(lin2020);
             lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
             trimmed = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
