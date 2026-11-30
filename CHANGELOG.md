@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.6.3] — 2026-12-01
+
+### Sustained `60fps` Thermal Fix: Fast `5-Tap` Zero-`exp()` Diagonal Chroma Filter (`HlgGlRenderer.kt`)
+- **Restored Fast `5-Tap` Diagonal Chroma Filter (`applyCinemaIspPass`):** Replaced the 9-tap dual-ring + 8 `exp()` loop with `v2.4.1`'s thermal-friendly **4 diagonal `±4.5 texel` taps (`5` total samples including center)** and fast linear weights (`max(0.0, 1.0 - abs(ySample - yCenter) * 16.0)`) fused with motion-gated temporal chroma history (`alpha <= 0.62`), eliminating Mali-G715 thermal throttling past the 9-second burst limit during sustained `2.5K 60fps HDR10+` recording.
+- **Preserved Full `v2.6.2` Color & Latitude Pipeline:** Retains the pitch-black `subFloorNeutral < 0.028` floor (full natural color in all real shadows), `applyAdaptiveShadowHighlightLatitude` (`0` extra texture fetches), and `applyCinemaColorScience` (skin-tone protection + Rec.2020 deep-color gamut soft-compression).
+
+---
+
 ## [v2.6.2] — 2026-12-01
 
 ### Pitch-Black Sensor Floor (`yPost < 0.028`) & Full Shadow Color Restoration (`HlgGlRenderer.kt`)

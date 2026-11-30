@@ -433,10 +433,10 @@ vec3 yCbCrToRgb(float y, vec2 cbcr, int inputMode) {
     return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
-// Reference-grade Apple/Cinema ISP pass (8-tap dual-ring edge-aware Cb/Cr + 1-tap temporal):
-// 1. 8-tap dual-ring (+/-2.5 cardinal & +/-5.5 diagonal) edge-aware Cb/Cr denoiser (9 samples total) + temporal fusion
+// Reference-grade Apple/Cinema ISP pass (thermal-optimized 5-tap diagonal + 1-tap temporal):
+// 1. 4 diagonal +/-4.5-texel edge-aware Cb/Cr taps (zero exp(), 5 total samples) + 1-tap temporal fusion (alpha <= 0.62)
 // 2. 100% crisp grain-preserving optical luminance Y with subtle halo-free structural edge clarity
-// 3. Post-neighbor sub-floor dark-current neutralizer (< 0.028 only; full color preserved above 0.028)
+// 3. Post-neighbor sub-floor dark-current neutralizer (< 0.028 only; full shadow color preserved above 0.028)
 vec3 applyCinemaIspPass(
     samplerExternalOES tex,
     vec2 uv,
@@ -457,83 +457,59 @@ vec3 applyCinemaIspPass(
         return center;
     }
 
-    vec2 stepInner = texelSize * 2.5;
-    vec2 stepOuter = texelSize * 5.5;
+    vec2 stepDiag = texelSize * 4.5;
     float fIso = float(iso);
     float isoNorm = fIso / max(float(maxIso), 800.0);
 
-    // Inner ring (+/-2.5 texel cardinal taps)
-    vec3 sN = texture2D(tex, uv + vec2(0.0, -stepInner.y)).rgb;
-    vec3 sS = texture2D(tex, uv + vec2(0.0,  stepInner.y)).rgb;
-    vec3 sW = texture2D(tex, uv + vec2(-stepInner.x, 0.0)).rgb;
-    vec3 sE = texture2D(tex, uv + vec2( stepInner.x, 0.0)).rgb;
-
-    // Outer ring (+/-5.5 texel diagonal taps) -> 9 total samples including center
-    vec3 sNW = texture2D(tex, uv + vec2(-stepOuter.x, -stepOuter.y)).rgb;
-    vec3 sNE = texture2D(tex, uv + vec2( stepOuter.x, -stepOuter.y)).rgb;
-    vec3 sSW = texture2D(tex, uv + vec2(-stepOuter.x,  stepOuter.y)).rgb;
-    vec3 sSE = texture2D(tex, uv + vec2( stepOuter.x,  stepOuter.y)).rgb;
-
-    float yN = dot(sN, lumaW);
-    float yS = dot(sS, lumaW);
-    float yW = dot(sW, lumaW);
-    float yE = dot(sE, lumaW);
+    // 4 diagonal +/-4.5 texel samples (5 total samples including center)
+    vec3 sNW = texture2D(tex, uv + vec2(-stepDiag.x, -stepDiag.y)).rgb;
+    vec3 sNE = texture2D(tex, uv + vec2( stepDiag.x, -stepDiag.y)).rgb;
+    vec3 sSW = texture2D(tex, uv + vec2(-stepDiag.x,  stepDiag.y)).rgb;
+    vec3 sSE = texture2D(tex, uv + vec2( stepDiag.x,  stepDiag.y)).rgb;
 
     float yNW = dot(sNW, lumaW);
     float yNE = dot(sNE, lumaW);
     float ySW = dot(sSW, lumaW);
     float ySE = dot(sSE, lumaW);
 
-    // Smooth local luminance estimate from center + 8 dual-ring taps (0 extra fetches)
-    yLocalOut = (yCenter + yN + yS + yW + yE + yNW + yNE + ySW + ySE) / 9.0;
+    // Smooth local luminance estimate from center + 4 diagonal taps (0 extra fetches)
+    yLocalOut = 0.2 * (yCenter + yNW + yNE + ySW + ySE);
 
-    // 1. Wide Dual-Ring Edge-Aware Chroma (Cb/Cr) Denoiser (exp(-abs(ySample - yCenter) * 28.0))
-    float wN  = exp(-abs(yN  - yCenter) * 28.0);
-    float wS  = exp(-abs(yS  - yCenter) * 28.0);
-    float wW  = exp(-abs(yW  - yCenter) * 28.0);
-    float wE  = exp(-abs(yE  - yCenter) * 28.0);
-    float wNW = exp(-abs(yNW - yCenter) * 28.0);
-    float wNE = exp(-abs(yNE - yCenter) * 28.0);
-    float wSW = exp(-abs(ySW - yCenter) * 28.0);
-    float wSE = exp(-abs(ySE - yCenter) * 28.0);
+    // 1. Fast 5-Tap Diagonal Edge-Aware Chroma (Cb/Cr) Filter (zero exp() ALU overhead)
+    float wNW = max(0.0, 1.0 - abs(yNW - yCenter) * 16.0);
+    float wNE = max(0.0, 1.0 - abs(yNE - yCenter) * 16.0);
+    float wSW = max(0.0, 1.0 - abs(ySW - yCenter) * 16.0);
+    float wSE = max(0.0, 1.0 - abs(ySE - yCenter) * 16.0);
 
     vec2 cbcrCenter = rgbToCbCr(center, yCenter, inputMode);
     vec2 cbcrAccum = cbcrCenter
-        + rgbToCbCr(sN,  yN,  inputMode) * wN
-        + rgbToCbCr(sS,  yS,  inputMode) * wS
-        + rgbToCbCr(sW,  yW,  inputMode) * wW
-        + rgbToCbCr(sE,  yE,  inputMode) * wE
         + rgbToCbCr(sNW, yNW, inputMode) * wNW
         + rgbToCbCr(sNE, yNE, inputMode) * wNE
         + rgbToCbCr(sSW, ySW, inputMode) * wSW
         + rgbToCbCr(sSE, ySE, inputMode) * wSE;
-    float totalChromaWeight = 1.0 + wN + wS + wW + wE + wNW + wNE + wSW + wSE;
-    vec2 cbcrWide = cbcrAccum / totalChromaWeight;
+    float totalChromaWeight = 1.0 + wNW + wNE + wSW + wSE;
+    vec2 cbcrStripped = cbcrAccum / totalChromaWeight;
 
     float chromaToneMask = 1.0 - smoothstep(0.75, 0.96, yCenter);
-    float lowLightMask = 1.0 - smoothstep(0.22, 0.42, yCenter);
-    float spatialChromaBlend = mix(0.72, 0.96, clamp(smoothstep(0.10, 0.65, isoNorm) * 0.70 + lowLightMask * 0.30, 0.0, 1.0)) * chromaToneMask;
-    vec2 cbcrOut = mix(cbcrCenter, cbcrWide, spatialChromaBlend);
+    float chromaBlend = mix(0.68, 0.94, smoothstep(100.0, 700.0, fIso)) * chromaToneMask;
+    vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    // 1b. Motion-Aligned Temporal Chroma Fusion (alpha up to 0.68 when abs(yCenter - hist.r) < 0.035, scaled across y < 0.42 & high isoNorm)
+    // 1b. Motion-Gated 1-Tap Temporal Chroma Fusion (alpha up to 0.62, edge-gated, zero ghosting)
     if (useChromaHistory == 1) {
         vec4 hist = texture2D(chromaHistoryTex, histUv);
-        float histLumaDiff = abs(yCenter - hist.r);
-        float histEdgeGate = 1.0 - smoothstep(0.035, 0.085, histLumaDiff);
+        float histEdgeGate = 1.0 - smoothstep(0.035, 0.095, abs(yCenter - hist.r));
         float histChromaGate = 1.0 - smoothstep(0.045, 0.140, length(cbcrOut - hist.gb));
-        float lowLightBoost = 1.0 - smoothstep(0.18, 0.42, yCenter);
-        float isoBoost = smoothstep(0.15, 0.70, isoNorm);
-        float temporalAlpha = mix(0.32, 0.68, clamp(0.45 * isoBoost + 0.55 * lowLightBoost * isoBoost, 0.0, 1.0));
+        float temporalAlpha = mix(0.32, 0.62, smoothstep(0.15, 0.70, isoNorm));
         cbcrOut = mix(cbcrOut, hist.gb, temporalAlpha * histEdgeGate * histChromaGate * chromaToneMask);
     }
 
-    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity (zero luminance blur)
-    float gx = yE - yW;
-    float gy = yS - yN;
-    float gradMag = length(vec2(gx, gy));
+    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity (zero extra fetches)
+    float gx = (yNE + ySE) - (yNW + ySW);
+    float gy = (ySW + ySE) - (yNW + yNE);
+    float gradMag = length(vec2(gx, gy)) * 0.5;
 
     float noiseThreshold = mix(0.026, 0.068, smoothstep(100.0, 1000.0, fIso));
-    float yMean = 0.25 * (yN + yS + yW + yE);
+    float yMean = 0.25 * (yNW + yNE + ySW + ySE);
     float rawDetail = yCenter - yMean;
     float softDetail = rawDetail / (1.0 + abs(rawDetail) * 10.0);
 
