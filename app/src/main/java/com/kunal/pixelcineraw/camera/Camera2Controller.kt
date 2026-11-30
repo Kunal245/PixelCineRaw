@@ -121,6 +121,8 @@ class Camera2Controller(
     @Volatile private var currentEffectiveIso = _state.value.iso.toFloat()
     @Volatile private var lastAppliedIso = _state.value.iso
     @Volatile private var lastAppliedBoost = 100
+    @Volatile private var lastAppliedNrMode = -1
+    private var lastNrModeSwitchTimeMs = 0L
     private var isIsoCheckScheduled = false
 
     // Lock-free VSYNC Focus Sync State
@@ -623,8 +625,10 @@ class Camera2Controller(
                 }
                 it.setLutPreset(lutMode)
                 it.setLutBakeEnabled(_state.value.isLutBakeEnabled)
+                it.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
                 hlgGlRenderer = it
             }
+            renderer.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
 
             if (!renderer.isReady) {
                 renderer.initialize(
@@ -1076,40 +1080,97 @@ class Camera2Controller(
         // 7. Tone Curves: High quality ISP tone-mapping across all modes for neutral white highlights
         builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
 
-        // 8. Clean Cinema ISP vs Stock Processing
-        if (state.ispMode == IspMode.CLEAN) {
-            val edgeMode = when {
-                spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_OFF) -> CaptureRequest.EDGE_MODE_OFF
-                spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
-                else -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            }
-            builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+        // 8. ISO-Adaptive Hybrid Cinema ISP vs Raw/Clean vs Stock Processing
+        when (state.ispMode) {
+            IspMode.CINEMA -> {
+                val edgeMode = when {
+                    spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_OFF) -> CaptureRequest.EDGE_MODE_OFF
+                    spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
+                    else -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                }
+                builder.set(CaptureRequest.EDGE_MODE, edgeMode)
 
-            val nrMode = when {
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                val effectiveIsoForNr = if (state.isManualExposure && !state.isAutoIso) {
+                    currentEffectiveIso.roundToInt().coerceIn(spec.isoRange.lower, spec.isoRange.upper)
+                } else {
+                    (lastIso ?: state.iso).coerceIn(spec.isoRange.lower, spec.isoRange.upper)
+                }
+                val nrMode = resolveCinemaNoiseReductionMode(spec, effectiveIsoForNr)
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+                lastAppliedNrMode = nrMode
+
+                try {
+                    builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
+                    builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                    builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                    builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Optional ISP quality modes not supported on this sensor", e)
+                }
+            }
+            IspMode.CLEAN -> {
+                val edgeMode = when {
+                    spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_OFF) -> CaptureRequest.EDGE_MODE_OFF
+                    spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
+                    else -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                }
+                builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+
+                val nrMode = when {
+                    spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                    spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                    else -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                }
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+                lastAppliedNrMode = nrMode
+
+                try {
+                    builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
+                    builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                    builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                    builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Optional ISP quality modes not supported on this sensor", e)
+                }
+            }
+            IspMode.STOCK -> {
+                val edgeMode = if (spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) {
+                    CaptureRequest.EDGE_MODE_FAST
+                } else {
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                }
+                builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+
+                val nrMode = if (spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                } else {
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                }
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+                lastAppliedNrMode = nrMode
+            }
+        }
+    }
+
+    private fun resolveCinemaNoiseReductionMode(spec: CameraSensorSpec, effectiveIso: Int): Int {
+        return if (effectiveIso <= 250) {
+            when {
+                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
                 else -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
             }
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
-
-            try {
-                builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
-                builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
-                builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
-                builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
-            } catch (e: Exception) {
-                Log.w(TAG, "Optional ISP quality modes not supported on this sensor", e)
-            }
         } else {
-            val edgeMode = if (spec.supportedEdgeModes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY)) {
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            } else CaptureRequest.EDGE_MODE_FAST
-            builder.set(CaptureRequest.EDGE_MODE, edgeMode)
-
-            val nrMode = if (spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            } else CaptureRequest.NOISE_REDUCTION_MODE_FAST
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+            when {
+                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+            }
         }
     }
 
@@ -1198,6 +1259,35 @@ class Camera2Controller(
 
             if (hasPendingRamp) {
                 applyHardwareParametersRamping(force = false)
+            }
+
+            // ISO-Adaptive Cinema ISP: adapt NOISE_REDUCTION_MODE around ISO 250 in Auto ISO / Auto Exposure
+            val currentState = _state.value
+            val currentSpec = currentState.currentSensorSpec
+            val measuredIso = lastIso
+            if (currentState.ispMode == IspMode.CINEMA &&
+                isUsingHardwareAe &&
+                currentSpec != null &&
+                measuredIso != null
+            ) {
+                val targetNrMode = resolveCinemaNoiseReductionMode(currentSpec, measuredIso)
+                if (targetNrMode != lastAppliedNrMode && (nowMs - lastNrModeSwitchTimeMs >= 500L || lastAppliedNrMode == -1)) {
+                    lastAppliedNrMode = targetNrMode
+                    lastNrModeSwitchTimeMs = nowMs
+                    val builder = previewRequestBuilder
+                    val sessionRef = captureSession
+                    val handlerRef = cameraHandler
+                    if (builder != null && sessionRef != null && handlerRef != null) {
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, targetNrMode)
+                        if (!hasPendingRamp) {
+                            try {
+                                sessionRef.setRepeatingRequest(builder.build(), this, handlerRef)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Failed to update Cinema ISP NR mode", e)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1450,6 +1540,14 @@ class Camera2Controller(
                 if (supportsBoost) {
                     builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
                 }
+                if (stateVal.ispMode == IspMode.CINEMA) {
+                    val targetNrMode = resolveCinemaNoiseReductionMode(spec, applyBase)
+                    if (targetNrMode != lastAppliedNrMode) {
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, targetNrMode)
+                        lastAppliedNrMode = targetNrMode
+                        lastNrModeSwitchTimeMs = SystemClock.uptimeMillis()
+                    }
+                }
                 lastAppliedIso = applyBase
                 lastAppliedBoost = 100
                 needsRepeatingRequest = true
@@ -1665,6 +1763,7 @@ class Camera2Controller(
         lastAppliedWbKelvin = defaultState.wbKelvin
         smoothedWbKelvin = defaultState.wbKelvin.toFloat()
 
+        hlgGlRenderer?.setCinemaIspEnabled(defaultState.ispMode == IspMode.CINEMA)
         selectLens(defaultState.selectedLens)
         createAndSetRepeatingRequest()
     }
@@ -2093,11 +2192,16 @@ class Camera2Controller(
     }
 
     /**
-     * User Action: Cinema ISP Mode (Clean vs Stock)
+     * User Action: Cinema ISP Mode (CINEMA -> CLEAN -> STOCK -> CINEMA)
      */
     fun toggleIspMode() {
-        val nextMode = if (_state.value.ispMode == IspMode.CLEAN) IspMode.STOCK else IspMode.CLEAN
+        val nextMode = when (_state.value.ispMode) {
+            IspMode.CINEMA -> IspMode.CLEAN
+            IspMode.CLEAN -> IspMode.STOCK
+            IspMode.STOCK -> IspMode.CINEMA
+        }
         _state.update { it.copy(ispMode = nextMode) }
+        hlgGlRenderer?.setCinemaIspEnabled(nextMode == IspMode.CINEMA)
         persistState()
         createAndSetRepeatingRequest()
     }

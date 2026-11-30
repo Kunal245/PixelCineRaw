@@ -454,8 +454,8 @@ fun FormatColorQuickSheet(
                 modifier = Modifier.weight(1f)
             )
             QuickChip(
-                label = "ISP:${state.ispMode.name}",
-                isActive = state.ispMode == IspMode.CLEAN,
+                label = "ISP:${state.ispMode.shortLabel}",
+                isActive = state.ispMode != IspMode.STOCK,
                 onClick = onIspToggle,
                 modifier = Modifier.weight(1.1f)
             )

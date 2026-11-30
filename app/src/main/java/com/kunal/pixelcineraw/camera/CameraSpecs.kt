@@ -73,9 +73,10 @@ enum class ColorProfile(val label: String, val description: String) {
     HDR10_PLUS("HDR10+ PQ", "SMPTE ST.2084 PQ Dynamic HDR (BT.2020)")
 }
 
-enum class IspMode(val label: String, val description: String) {
-    CLEAN("CLEAN", "Natural cinema texture: minimal noise reduction, zero artificial sharpening"),
-    STOCK("STOCK", "Standard OEM processing with sharpening and heavy noise reduction")
+enum class IspMode(val label: String, val shortLabel: String, val description: String) {
+    CINEMA("CINEMA", "CINEMA", "ISO-adaptive hybrid cinema ISP: EDGE OFF, low-ISO micro-detail, clean high-ISO shadows"),
+    CLEAN("RAW/CLEAN", "CLEAN", "Pure raw sensor texture: EDGE OFF and NOISE_REDUCTION OFF"),
+    STOCK("STOCK", "STOCK", "Standard OEM processing with fast sharpening and noise reduction")
 }
 
 enum class IntraFrameMode(val label: String) {

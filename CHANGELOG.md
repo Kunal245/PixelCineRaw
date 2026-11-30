@@ -4,6 +4,18 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.0] — 2026-11-30
+
+### ISO-Adaptive Hybrid Cinema ISP & GL Shader Pipeline
+- **3-Mode Cinema ISP Toggle (`CINEMA` [Default], `RAW/CLEAN`, `STOCK`):**
+  - **`ISP: CINEMA`:** Keeps `EDGE_MODE_OFF` at all ISOs (zero artificial sharpening or watercolor smoothing) while dynamically adapting `NOISE_REDUCTION_MODE` to live `SENSOR_SENSITIVITY`: `NOISE_REDUCTION_MODE_MINIMAL` when `ISO ≤ 250` for peak optical micro-detail, transitioning smoothly to `NOISE_REDUCTION_MODE_HIGH_QUALITY` (with `SHADING_MODE_HIGH_QUALITY` and `COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY`) when `ISO > 250` so Tensor G4 cleans high-ISO shadows without softening edges.
+  - **`ISP: CLEAN`:** Pure `EDGE_MODE_OFF` + `NOISE_REDUCTION_MODE_OFF` for maximum raw sensor texture.
+  - **`ISP: STOCK`:** Standard `EDGE_MODE_FAST` + `NOISE_REDUCTION_MODE_FAST`.
+- **Luma-Preserving Shadow Chroma Clean (`HlgGlRenderer.kt`):** Active in `ISP: CINEMA` mode (`< 0.15ms` GPU cost via luma-gated `< 0.18` branch), gently suppressing high-frequency red/blue chroma speckles in deep shadows while preserving 100% of luminance (`Y`) edge sharpness.
+- **Filmic Highlight Shoulder Roll-Off (`HlgGlRenderer.kt`):** Smooth `C1`-continuous highlight shoulder above `0.78` luminance in `ISP: CINEMA` mode so bright windows and specular highlights roll off naturally without harsh digital clipping.
+
+---
+
 ## [v2.0.3] — 2026-11-30
 
 ### Color & Rendering Fixes

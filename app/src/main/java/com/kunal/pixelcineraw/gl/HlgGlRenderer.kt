@@ -130,6 +130,7 @@ uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HD
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
+uniform int uCinemaIsp;  // 0 = off, 1 = on (luma-preserving shadow chroma clean + filmic highlight shoulder)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
 varying vec2 vTextureCoord;
@@ -270,16 +271,58 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord) {
     return max(vec3(0.0), color + vec3(dither));
 }
 
-// Smooth cubic highlight shoulder roll-off above 0.82 luminance
-// Eliminates abrupt highlight knee transitions and sky color shifting before HLG/PQ OETF
-vec3 applyHighlightShoulder(vec3 color) {
+// Luma-preserving shadow chroma clean (active only when uCinemaIsp == 1 and luma < 0.18)
+// Suppresses high-frequency R/B chroma speckles in deep shadows while keeping 100% of luminance (Y) sharpness intact.
+vec3 applyShadowChromaClean(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord) {
+    float yCenter = dot(center, vec3(0.2126, 0.7152, 0.0722));
+    if (yCenter >= 0.18 || texelSize.x <= 0.0 || texelSize.y <= 0.0) {
+        return center;
+    }
+
+    float rot = ign(fragCoord) * 6.2831853;
+    vec2 offset = vec2(cos(rot), sin(rot)) * (1.75 * texelSize);
+
+    vec3 s1 = texture2D(tex, uv + offset).rgb;
+    vec3 s2 = texture2D(tex, uv - offset).rgb;
+
+    float y1 = dot(s1, vec3(0.2126, 0.7152, 0.0722));
+    float y2 = dot(s2, vec3(0.2126, 0.7152, 0.0722));
+
+    vec3 cCenter = center - vec3(yCenter);
+    vec3 cAccum = cCenter;
+    float totalWeight = 1.0;
+
+    float d1 = abs(yCenter - y1);
+    if (d1 < 0.075) {
+        float w1 = 1.0 - (d1 / 0.075);
+        cAccum += (s1 - vec3(y1)) * w1;
+        totalWeight += w1;
+    }
+    float d2 = abs(yCenter - y2);
+    if (d2 < 0.075) {
+        float w2 = 1.0 - (d2 / 0.075);
+        cAccum += (s2 - vec3(y2)) * w2;
+        totalWeight += w2;
+    }
+
+    vec3 cClean = cAccum / totalWeight;
+    float shadowBlend = clamp((0.18 - yCenter) / 0.15, 0.0, 1.0);
+    shadowBlend = shadowBlend * shadowBlend * (3.0 - 2.0 * shadowBlend) * 0.65;
+
+    return clamp(vec3(yCenter) + mix(cCenter, cClean, shadowBlend), 0.0, 1.0);
+}
+
+// C1-continuous filmic highlight shoulder roll-off above 0.78 luminance
+// Preserves hue and midtones while rolling off bright windows and specular highlights without harsh clipping.
+vec3 applyFilmicHighlightRollOff(vec3 color) {
     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    if (luma > 0.82) {
-        float t = clamp((luma - 0.82) / 0.18, 0.0, 1.0);
-        // Smooth cubic Hermite curve with continuous 1st derivative at 0.82
-        float rolledLuma = 0.82 + 0.18 * (t - (t * t * t) * 0.3333333) * 1.5;
+    if (luma > 0.78) {
+        float knee = 0.78;
+        float headroom = 0.22;
+        float d = luma - knee;
+        float rolledLuma = knee + (headroom * d) / (headroom + d * 0.20);
         float scale = rolledLuma / max(1e-5, luma);
-        return color * scale;
+        return clamp(color * scale, 0.0, 1.0);
     }
     return color;
 }
@@ -290,6 +333,10 @@ void main() {
 
     if (uDeband == 1) {
         color = applyDebandFast(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy);
+    }
+
+    if (uCinemaIsp == 1) {
+        color = applyShadowChromaClean(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy);
     }
 
     // 3D LUT Simulation pass
@@ -304,6 +351,10 @@ void main() {
     if (uFalseColor == 1) {
         gl_FragColor = vec4(applyFalseColor(color), 1.0);
         return;
+    }
+
+    if (uCinemaIsp == 1) {
+        color = applyFilmicHighlightRollOff(color);
     }
 
     if (uColorMode == 2) {
@@ -390,6 +441,7 @@ void main() {
     private var uFalseColorLoc: Int = -1
     private var uLutPresetLoc: Int = -1
     private var uDebandLoc: Int = -1
+    private var uCinemaIspLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
 
     // Single-Pass 10-bit GL_RGB10_A2 FBO & Pass-Through Blit Shader
@@ -512,6 +564,14 @@ void main() {
 
     fun setDeband(enabled: Boolean) {
         isDebandEnabled = enabled
+    }
+
+    @Volatile
+    var isCinemaIspEnabled: Boolean = true
+        private set
+
+    fun setCinemaIspEnabled(enabled: Boolean) {
+        isCinemaIspEnabled = enabled
     }
 
     val timestampIsoMap = TimestampIsoMap()
@@ -1060,6 +1120,7 @@ void main() {
         uFalseColorLoc = GLES20.glGetUniformLocation(programId, "uFalseColor")
         uLutPresetLoc = GLES20.glGetUniformLocation(programId, "uLutPreset")
         uDebandLoc = GLES20.glGetUniformLocation(programId, "uDeband")
+        uCinemaIspLoc = GLES20.glGetUniformLocation(programId, "uCinemaIsp")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
@@ -1587,6 +1648,9 @@ void main() {
         }
         if (uDebandLoc != -1) {
             GLES20.glUniform1i(uDebandLoc, if (isDebandEnabled) 1 else 0)
+        }
+        if (uCinemaIspLoc != -1) {
+            GLES20.glUniform1i(uCinemaIspLoc, if (isCinemaIspEnabled) 1 else 0)
         }
         if (uTexelSizeLoc != -1) {
             val tw = maxOf(1, streamWidth).toFloat()
