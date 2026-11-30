@@ -456,22 +456,6 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
-// Color-Preserving Dark-Current Pedestal Balancer:
-// Preserves 100% of luminance/brightness (never multiplies minC or yLin down -> zero crushed night shadows)
-// and keeps 100% of dim-object color (yLin >= 0.0115 -> zero monochrome desaturation),
-// while capping excess single-channel red/blue dark-current spikes below 0.0045-0.0115 normalized by per-lens max ISO.
-vec3 applyDarkCurrentBalancer(vec3 linearRgb, int iso, int maxIso) {
-    float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
-    float isoNorm = float(iso) / max(float(maxIso), 800.0);
-    float isoFactor = smoothstep(0.25, 0.72, isoNorm);
-    if (isoFactor <= 0.0 || yLin >= 0.0115) {
-        return linearRgb;
-    }
-    float minC = min(linearRgb.r, min(linearRgb.g, linearRgb.b));
-    vec3 excessChroma = max(linearRgb - vec3(minC), vec3(0.0));
-    return vec3(minC) + excessChroma * mix(1.0, smoothstep(0.0045, 0.0115, yLin), isoFactor);
-}
-
 void main() {
     vec4 src = texture2D(sTexture, vTextureCoord);
     vec3 color = src.rgb;
@@ -484,11 +468,17 @@ void main() {
         color = applyCinemaIspPass(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso, uFrameSeed);
     }
 
-    // Color-Preserving Dark-Current Pedestal Balancer in Linear Space (zero ghosting, zero brightness crush)
+    // Non-Crushing Sub-0.014 Linear Chroma Neutralizer (zero shadow crush, zero washout above yLin > 0.014)
     vec3 balancedLinear = vec3(0.0);
     bool hasLinearBalanced = false;
     if (uCinemaIsp == 1) {
-        balancedLinear = applyDarkCurrentBalancer(pow(max(vec3(0.0), color), vec3(2.2)), uIso, uMaxIso);
+        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
+        float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
+        float isoNorm = float(uIso) / max(float(uMaxIso), 800.0);
+        float isoFactor = smoothstep(0.30, 0.75, isoNorm);
+        float subFloorNeutral = (1.0 - smoothstep(0.004, 0.014, yLin)) * isoFactor;
+        linearRgb = mix(linearRgb, vec3(yLin), subFloorNeutral);
+        balancedLinear = linearRgb;
         color = pow(max(vec3(0.0), balancedLinear), vec3(1.0 / 2.2));
         hasLinearBalanced = true;
     }

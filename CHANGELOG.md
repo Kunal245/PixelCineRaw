@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.2.3] — 2026-11-30
+
+### Non-Crushing Sub-`0.014` Linear Chroma Neutralizer (`HlgGlRenderer.kt`)
+- **Sub-`0.014` Linear Chroma Neutralizer:** Replaced `applyDarkCurrentBalancer` in `HlgGlRenderer.kt` with a non-crushing linear chroma neutralizer (`subFloorNeutral = (1.0 - smoothstep(0.004, 0.014, yLin)) * isoFactor`, `linearRgb = mix(linearRgb, vec3(yLin), subFloorNeutral)`), scaled by per-lens normalized ISO (`isoNorm = float(uIso) / max(float(uMaxIso), 800.0)`, `isoFactor = smoothstep(0.30, 0.75, isoNorm)`).
+- **Zero Shadow Crush & Zero Color Washout:** Eliminates covered-lens `R > B > G` dark-current tint (`yLin < 0.013`) on both `1×` main and `0.5×` ultrawide while preserving 100% of `yLin` shadow brightness and keeping real dim walls/night objects (`yLin > 0.014`) completely untouched.
+
+---
+
 ## [v2.2.2] — 2026-11-30
 
 ### Per-Lens Normalized ISO (`uMaxIso`) & Sub-Pedestal Dark-Current Floor (`Camera2Controller.kt` & `HlgGlRenderer.kt`)
