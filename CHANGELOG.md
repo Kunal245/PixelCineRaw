@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.6.1] — 2026-12-01
+
+### Wide Dual-Ring Edge-Aware `Cb/Cr` Chroma-Only Denoiser (`HlgGlRenderer.kt`)
+- **8-Tap Dual-Ring Edge-Aware `Cb/Cr` Denoiser (`applyCinemaIspPass`):** Upgraded `ISP: CINEMA` at `uIso > 200` to sample an **8-tap dual-ring (`±2.5` cardinal + `±5.5` diagonal texels, `9` total samples including center)** `Cb/Cr` neighborhood weighted by exponential luma similarity (`exp(-abs(ySample - yCenter) * 28.0)`), eliminating pixel-to-pixel red/green/blue chroma confetti on dim walls and low-light shadows (`y = 0.095..0.42`) without color bleeding across sharp edges.
+- **Low-Light Motion-Gated Temporal Chroma Fusion (`alpha <= 0.68`):** Fused the wide dual-ring spatial `Cb/Cr` average with motion-aligned temporal chroma history (`alpha` up to `0.68` when `abs(yCenter - hist.r) < 0.035`), scaled across low-light shadows (`y < 0.42`) and high `isoNorm` while keeping **100% crisp full-resolution optical luminance `Y`** and **100% true color saturation** above `0.095` (zero desaturation, zero shadow crush).
+
+---
+
 ## [v2.6.0] — 2026-11-30
 
 ### Cinema Color Science (`Skin-Tone Protection + Deep-Color Gamut Compression`) & Adaptive Shadow-Highlight Latitude (`HlgGlRenderer.kt`)

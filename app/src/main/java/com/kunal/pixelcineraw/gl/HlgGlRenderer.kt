@@ -157,9 +157,10 @@ void main() {
     // Ultra-fast 1-tap direct center history fetch gated by luma & chroma motion deltas (zero ghosting)
     vec4 prev = texture2D(sPrevHistory, vHistCoord);
     float isoNorm = float(uIso) / max(float(uMaxIso), 800.0);
-    float lumaGate = 1.0 - smoothstep(0.025, 0.075, abs(y0 - prev.r));
-    float chromaGate = 1.0 - smoothstep(0.030, 0.090, length(cbcr0 - prev.gb));
-    float isoChromaStrength = mix(0.30, 0.55, smoothstep(0.10, 0.70, isoNorm));
+    float lumaGate = 1.0 - smoothstep(0.035, 0.085, abs(y0 - prev.r));
+    float chromaGate = 1.0 - smoothstep(0.045, 0.130, length(cbcr0 - prev.gb));
+    float lowLightBoost = 1.0 - smoothstep(0.18, 0.42, y0);
+    float isoChromaStrength = mix(0.35, 0.68, clamp(smoothstep(0.10, 0.70, isoNorm) * (0.65 + 0.35 * lowLightBoost), 0.0, 1.0));
     float alpha = isoChromaStrength * lumaGate * chromaGate;
 
     vec2 cbcrOut = mix(cbcr0, prev.gb, alpha);
@@ -432,10 +433,10 @@ vec3 yCbCrToRgb(float y, vec2 cbcr, int inputMode) {
     return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
-// Reference-grade Apple/Cinema ISP pass (thermal-optimized 5-tap diagonal + 1-tap temporal):
-// 1. 4 diagonal +/-4.5-texel edge-aware bilateral Cb/Cr taps + 1-tap motion-gated temporal chroma clean
+// Reference-grade Apple/Cinema ISP pass (8-tap dual-ring edge-aware Cb/Cr + 1-tap temporal):
+// 1. 8-tap dual-ring (+/-2.5 cardinal & +/-5.5 diagonal) edge-aware Cb/Cr denoiser (9 samples total) + temporal fusion
 // 2. 100% crisp grain-preserving optical luminance Y with subtle halo-free structural edge clarity
-// 3. Post-neighbor sub-floor dark-current neutralizer (eliminates high-ISO tint without crushing shadows)
+// 3. Post-neighbor sub-floor dark-current neutralizer (< 0.095 only; zero desaturation above 0.095)
 vec3 applyCinemaIspPass(
     samplerExternalOES tex,
     vec2 uv,
@@ -456,58 +457,83 @@ vec3 applyCinemaIspPass(
         return center;
     }
 
-    vec2 stepDiag = texelSize * 4.5;
+    vec2 stepInner = texelSize * 2.5;
+    vec2 stepOuter = texelSize * 5.5;
     float fIso = float(iso);
+    float isoNorm = fIso / max(float(maxIso), 800.0);
 
-    // 4 diagonal +/-4.5 texel samples (5 total samples including center)
-    vec3 sNW = texture2D(tex, uv + vec2(-stepDiag.x, -stepDiag.y)).rgb;
-    vec3 sNE = texture2D(tex, uv + vec2( stepDiag.x, -stepDiag.y)).rgb;
-    vec3 sSW = texture2D(tex, uv + vec2(-stepDiag.x,  stepDiag.y)).rgb;
-    vec3 sSE = texture2D(tex, uv + vec2( stepDiag.x,  stepDiag.y)).rgb;
+    // Inner ring (+/-2.5 texel cardinal taps)
+    vec3 sN = texture2D(tex, uv + vec2(0.0, -stepInner.y)).rgb;
+    vec3 sS = texture2D(tex, uv + vec2(0.0,  stepInner.y)).rgb;
+    vec3 sW = texture2D(tex, uv + vec2(-stepInner.x, 0.0)).rgb;
+    vec3 sE = texture2D(tex, uv + vec2( stepInner.x, 0.0)).rgb;
+
+    // Outer ring (+/-5.5 texel diagonal taps) -> 9 total samples including center
+    vec3 sNW = texture2D(tex, uv + vec2(-stepOuter.x, -stepOuter.y)).rgb;
+    vec3 sNE = texture2D(tex, uv + vec2( stepOuter.x, -stepOuter.y)).rgb;
+    vec3 sSW = texture2D(tex, uv + vec2(-stepOuter.x,  stepOuter.y)).rgb;
+    vec3 sSE = texture2D(tex, uv + vec2( stepOuter.x,  stepOuter.y)).rgb;
+
+    float yN = dot(sN, lumaW);
+    float yS = dot(sS, lumaW);
+    float yW = dot(sW, lumaW);
+    float yE = dot(sE, lumaW);
 
     float yNW = dot(sNW, lumaW);
     float yNE = dot(sNE, lumaW);
     float ySW = dot(sSW, lumaW);
     float ySE = dot(sSE, lumaW);
 
-    // Smooth local luminance estimate from already-sampled center + 4 diagonal taps (0 extra fetches)
-    yLocalOut = 0.2 * (yCenter + yNW + yNE + ySW + ySE);
+    // Smooth local luminance estimate from center + 8 dual-ring taps (0 extra fetches)
+    yLocalOut = (yCenter + yN + yS + yW + yE + yNW + yNE + ySW + ySE) / 9.0;
 
-    // 1. Fast 5-Tap Diagonal Edge-Aware Chroma (Cb/Cr) Cleaner
-    float chromaEdgeSigma = mix(0.085, 0.145, smoothstep(100.0, 800.0, fIso));
-
-    float wNW = clamp(1.0 - abs(yCenter - yNW) / chromaEdgeSigma, 0.0, 1.0); wNW *= wNW;
-    float wNE = clamp(1.0 - abs(yCenter - yNE) / chromaEdgeSigma, 0.0, 1.0); wNE *= wNE;
-    float wSW = clamp(1.0 - abs(yCenter - ySW) / chromaEdgeSigma, 0.0, 1.0); wSW *= wSW;
-    float wSE = clamp(1.0 - abs(yCenter - ySE) / chromaEdgeSigma, 0.0, 1.0); wSE *= wSE;
+    // 1. Wide Dual-Ring Edge-Aware Chroma (Cb/Cr) Denoiser (exp(-abs(ySample - yCenter) * 28.0))
+    float wN  = exp(-abs(yN  - yCenter) * 28.0);
+    float wS  = exp(-abs(yS  - yCenter) * 28.0);
+    float wW  = exp(-abs(yW  - yCenter) * 28.0);
+    float wE  = exp(-abs(yE  - yCenter) * 28.0);
+    float wNW = exp(-abs(yNW - yCenter) * 28.0);
+    float wNE = exp(-abs(yNE - yCenter) * 28.0);
+    float wSW = exp(-abs(ySW - yCenter) * 28.0);
+    float wSE = exp(-abs(ySE - yCenter) * 28.0);
 
     vec2 cbcrCenter = rgbToCbCr(center, yCenter, inputMode);
     vec2 cbcrAccum = cbcrCenter
+        + rgbToCbCr(sN,  yN,  inputMode) * wN
+        + rgbToCbCr(sS,  yS,  inputMode) * wS
+        + rgbToCbCr(sW,  yW,  inputMode) * wW
+        + rgbToCbCr(sE,  yE,  inputMode) * wE
         + rgbToCbCr(sNW, yNW, inputMode) * wNW
         + rgbToCbCr(sNE, yNE, inputMode) * wNE
         + rgbToCbCr(sSW, ySW, inputMode) * wSW
         + rgbToCbCr(sSE, ySE, inputMode) * wSE;
-    float totalChromaWeight = 1.0 + wNW + wNE + wSW + wSE;
-    vec2 cbcrStripped = cbcrAccum / totalChromaWeight;
+    float totalChromaWeight = 1.0 + wN + wS + wW + wE + wNW + wNE + wSW + wSE;
+    vec2 cbcrWide = cbcrAccum / totalChromaWeight;
 
     float chromaToneMask = 1.0 - smoothstep(0.75, 0.96, yCenter);
-    float chromaBlend = mix(0.68, 0.94, smoothstep(100.0, 700.0, fIso)) * chromaToneMask;
-    vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
+    float lowLightMask = 1.0 - smoothstep(0.22, 0.42, yCenter);
+    float spatialChromaBlend = mix(0.72, 0.96, clamp(smoothstep(0.10, 0.65, isoNorm) * 0.70 + lowLightMask * 0.30, 0.0, 1.0)) * chromaToneMask;
+    vec2 cbcrOut = mix(cbcrCenter, cbcrWide, spatialChromaBlend);
 
-    // 1b. Motion-Gated 1-Tap Temporal Chroma Fusion (edge-gated, zero luma blur, zero ghosting)
+    // 1b. Motion-Aligned Temporal Chroma Fusion (alpha up to 0.68 when abs(yCenter - hist.r) < 0.035, scaled across y < 0.42 & high isoNorm)
     if (useChromaHistory == 1) {
         vec4 hist = texture2D(chromaHistoryTex, histUv);
-        float histEdgeGate = 1.0 - smoothstep(0.03, 0.12, abs(yCenter - hist.r));
-        cbcrOut = mix(cbcrOut, hist.gb, 0.55 * histEdgeGate * chromaToneMask);
+        float histLumaDiff = abs(yCenter - hist.r);
+        float histEdgeGate = 1.0 - smoothstep(0.035, 0.085, histLumaDiff);
+        float histChromaGate = 1.0 - smoothstep(0.045, 0.140, length(cbcrOut - hist.gb));
+        float lowLightBoost = 1.0 - smoothstep(0.18, 0.42, yCenter);
+        float isoBoost = smoothstep(0.15, 0.70, isoNorm);
+        float temporalAlpha = mix(0.32, 0.68, clamp(0.45 * isoBoost + 0.55 * lowLightBoost * isoBoost, 0.0, 1.0));
+        cbcrOut = mix(cbcrOut, hist.gb, temporalAlpha * histEdgeGate * histChromaGate * chromaToneMask);
     }
 
-    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity (zero extra fetches)
-    float gx = (yNE + ySE) - (yNW + ySW);
-    float gy = (ySW + ySE) - (yNW + yNE);
-    float gradMag = length(vec2(gx, gy)) * 0.5;
+    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity (zero luminance blur)
+    float gx = yE - yW;
+    float gy = yS - yN;
+    float gradMag = length(vec2(gx, gy));
 
     float noiseThreshold = mix(0.026, 0.068, smoothstep(100.0, 1000.0, fIso));
-    float yMean = 0.25 * (yNW + yNE + ySW + ySE);
+    float yMean = 0.25 * (yN + yS + yW + yE);
     float rawDetail = yCenter - yMean;
     float softDetail = rawDetail / (1.0 + abs(rawDetail) * 10.0);
 
@@ -519,9 +545,8 @@ vec3 applyCinemaIspPass(
     vec3 rgb = yCbCrToRgb(yOut, cbcrOut, inputMode);
 
     // 3. Non-Crushing Sub-Floor Chroma Neutralizer (runs AFTER all sTexture & history sampling):
-    // Eliminates high-ISO sensor dark-current tint without reducing yPost brightness or washing out dim walls.
+    // Strictly below 0.095 so dim walls and skin (0.095..0.42) retain 100% of their true color.
     float yPost = dot(rgb, lumaW);
-    float isoNorm = float(iso) / max(float(maxIso), 800.0);
     float isoFactor = smoothstep(0.30, 0.75, isoNorm);
     float subFloorNeutral = (1.0 - smoothstep(0.035, 0.095, yPost)) * isoFactor;
     return mix(rgb, vec3(yPost), subFloorNeutral);
