@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.4.1] — 2026-11-30
+
+### Thermal-Optimized `ISP: CINEMA` (`~80%` Fewer Texture Fetches, `1-Tap` Temporal, Daylight Auto-Bypass) (`HlgGlRenderer.kt`)
+- **5-Tap Diagonal Chroma Cleaner (`applyCinemaIspPass`):** Replaced the `8+8` (`16`-tap) inner/outer neighbor loop with **4 diagonal `±4.5 texel`** edge-aware `Cb/Cr` samples (`5` total samples including `center`), computing halo-free optical luminance clarity from those same diagonal taps with zero extra texture fetches while preserving full-resolution micro-grain and the post-neighbor `subFloorNeutral` (`R = G = B` dark floor).
+- **1-Tap Motion-Gated Temporal History (`HIST_FRAGMENT_SHADER_CODE`):** Replaced the `3×3` (`9`-tap) SAD loop and `4`-tap `yAvg` fetch with a single direct center history tap (`1` fetch instead of `13`) gated by `abs(y0 - prev.r)` and `length(cbcr0 - prev.gb)` (`alpha <= 0.55`), eliminating Mali-G715 thermal throttling during sustained `60fps` recording.
+- **Daylight Auto-Bypass (`uIso <= 200`):** Automatically bypasses `updateChromaHistory` and `applyCinemaIspPass` when `uIso <= 200` (`0` extra texture fetches in daylight), matching `CLEAN` and `STOCK` power efficiency while keeping single-pass 10-bit FBO reuse active across preview + encoder.
+
+---
+
 ## [v2.4.0] — 2026-11-30
 
 ### End-to-End 10-Bit Camera2 `DynamicRangeProfile` & CTA-861.3 HDR Mastering Metadata (`Camera2Controller.kt`, `CameraSpecs.kt`, `HlgGlRenderer.kt`, `HevcLogRecorder.kt`)

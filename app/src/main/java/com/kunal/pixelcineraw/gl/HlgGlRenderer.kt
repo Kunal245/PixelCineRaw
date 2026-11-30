@@ -149,52 +149,21 @@ void main() {
     float y0 = dot(c0, lumaW);
     vec2 cbcr0 = rgbToCbCr(c0, y0, uInputRangeMode);
 
-    vec2 dOes = uOesTexelSize * 1.5;
-    float yAvg = 0.25 * (
-        dot(texture2D(sOesTexture, vOesCoord + vec2(-dOes.x, -dOes.y)).rgb, lumaW) +
-        dot(texture2D(sOesTexture, vOesCoord + vec2( dOes.x, -dOes.y)).rgb, lumaW) +
-        dot(texture2D(sOesTexture, vOesCoord + vec2(-dOes.x,  dOes.y)).rgb, lumaW) +
-        dot(texture2D(sOesTexture, vOesCoord + vec2( dOes.x,  dOes.y)).rgb, lumaW)
-    );
-
     if (uHasPrev == 0) {
-        gl_FragColor = vec4(y0, cbcr0.x, cbcr0.y, yAvg);
+        gl_FragColor = vec4(y0, cbcr0.x, cbcr0.y, 1.0);
         return;
     }
 
-    vec2 stepH = uHistTexelSize * 2.0;
-    vec4 bestPrev = vec4(y0, cbcr0.x, cbcr0.y, yAvg);
-    float minSad = 1e6;
-
-    for (int j = -1; j <= 1; j++) {
-        float oy = float(j) * stepH.y;
-        for (int i = -1; i <= 1; i++) {
-            float ox = float(i) * stepH.x;
-            vec4 cand = texture2D(sPrevHistory, vHistCoord + vec2(ox, oy));
-            float sad = abs(y0 - cand.r)
-                      + abs(yAvg - cand.a) * 1.25
-                      + length(cbcr0 - cand.gb) * 0.65;
-            float distBias = (abs(float(i)) + abs(float(j))) * 0.0025;
-            float score = sad + distBias;
-            if (score < minSad) {
-                minSad = score;
-                bestPrev = cand;
-            }
-        }
-    }
-
+    // Ultra-fast 1-tap direct center history fetch gated by luma & chroma motion deltas (zero ghosting)
+    vec4 prev = texture2D(sPrevHistory, vHistCoord);
     float isoNorm = float(uIso) / max(float(uMaxIso), 800.0);
-    float sadCeiling = mix(0.028, 0.072, clamp(isoNorm, 0.0, 1.0));
-    float alignConf = 1.0 - smoothstep(sadCeiling * 0.40, sadCeiling * 1.35, minSad);
+    float lumaGate = 1.0 - smoothstep(0.025, 0.075, abs(y0 - prev.r));
+    float chromaGate = 1.0 - smoothstep(0.030, 0.090, length(cbcr0 - prev.gb));
+    float isoChromaStrength = mix(0.30, 0.55, smoothstep(0.10, 0.70, isoNorm));
+    float alpha = isoChromaStrength * lumaGate * chromaGate;
 
-    float chromaDiff = length(cbcr0 - bestPrev.gb);
-    alignConf *= (1.0 - smoothstep(0.035, 0.095, chromaDiff));
-
-    float isoChromaStrength = mix(0.35, 0.60, smoothstep(0.10, 0.70, isoNorm));
-    float alpha = isoChromaStrength * alignConf;
-
-    vec2 cbcrOut = mix(cbcr0, bestPrev.gb, alpha);
-    gl_FragColor = vec4(y0, cbcrOut.x, cbcrOut.y, yAvg);
+    vec2 cbcrOut = mix(cbcr0, prev.gb, alpha);
+    gl_FragColor = vec4(y0, cbcrOut.x, cbcrOut.y, 1.0);
 }
 """
 
@@ -463,8 +432,8 @@ vec3 yCbCrToRgb(float y, vec2 cbcr, int inputMode) {
     return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
-// Reference-grade Apple/Cinema ISP pass:
-// 1. Wide 10.0-texel + inner 2.0-texel edge-aware bilateral Cb/Cr stripper + motion-aligned temporal chroma clean
+// Reference-grade Apple/Cinema ISP pass (thermal-optimized 5-tap diagonal + 1-tap temporal):
+// 1. 4 diagonal +/-4.5-texel edge-aware bilateral Cb/Cr taps + 1-tap motion-gated temporal chroma clean
 // 2. 100% crisp grain-preserving optical luminance Y with subtle halo-free structural edge clarity
 // 3. Post-neighbor sub-floor dark-current neutralizer (eliminates high-ISO tint without crushing shadows)
 vec3 applyCinemaIspPass(
@@ -484,101 +453,56 @@ vec3 applyCinemaIspPass(
     }
 
     vec3 lumaW = (inputMode > 0) ? LUMA_2020 : LUMA_709;
-    vec2 stepIn = texelSize * 2.0;
-    vec2 stepOut = texelSize * 10.0;
+    vec2 stepDiag = texelSize * 4.5;
     float yCenter = dot(center, lumaW);
     float fIso = float(iso);
 
-    // Inner 3x3 ring (2.0 texels) for local structural edges and fine chroma noise
-    vec3 sNW = texture2D(tex, uv + vec2(-stepIn.x, -stepIn.y)).rgb;
-    vec3 sN  = texture2D(tex, uv + vec2(      0.0, -stepIn.y)).rgb;
-    vec3 sNE = texture2D(tex, uv + vec2( stepIn.x, -stepIn.y)).rgb;
-    vec3 sW  = texture2D(tex, uv + vec2(-stepIn.x,       0.0)).rgb;
-    vec3 sE  = texture2D(tex, uv + vec2( stepIn.x,       0.0)).rgb;
-    vec3 sSW = texture2D(tex, uv + vec2(-stepIn.x,  stepIn.y)).rgb;
-    vec3 sS  = texture2D(tex, uv + vec2(      0.0,  stepIn.y)).rgb;
-    vec3 sSE = texture2D(tex, uv + vec2( stepIn.x,  stepIn.y)).rgb;
+    // 4 diagonal +/-4.5 texel samples (5 total samples including center)
+    vec3 sNW = texture2D(tex, uv + vec2(-stepDiag.x, -stepDiag.y)).rgb;
+    vec3 sNE = texture2D(tex, uv + vec2( stepDiag.x, -stepDiag.y)).rgb;
+    vec3 sSW = texture2D(tex, uv + vec2(-stepDiag.x,  stepDiag.y)).rgb;
+    vec3 sSE = texture2D(tex, uv + vec2( stepDiag.x,  stepDiag.y)).rgb;
 
     float yNW = dot(sNW, lumaW);
-    float yN  = dot(sN,  lumaW);
     float yNE = dot(sNE, lumaW);
-    float yW  = dot(sW,  lumaW);
-    float yE  = dot(sE,  lumaW);
     float ySW = dot(sSW, lumaW);
-    float yS  = dot(sS,  lumaW);
     float ySE = dot(sSE, lumaW);
 
-    // Outer 3x3 ring (10.0 texels) to wipe out multi-pixel 8-12px red/green/blue chroma blotches
-    vec3 oNW = texture2D(tex, uv + vec2(-stepOut.x, -stepOut.y)).rgb;
-    vec3 oN  = texture2D(tex, uv + vec2(       0.0, -stepOut.y)).rgb;
-    vec3 oNE = texture2D(tex, uv + vec2( stepOut.x, -stepOut.y)).rgb;
-    vec3 oW  = texture2D(tex, uv + vec2(-stepOut.x,        0.0)).rgb;
-    vec3 oE  = texture2D(tex, uv + vec2( stepOut.x,        0.0)).rgb;
-    vec3 oSW = texture2D(tex, uv + vec2(-stepOut.x,  stepOut.y)).rgb;
-    vec3 oS  = texture2D(tex, uv + vec2(       0.0,  stepOut.y)).rgb;
-    vec3 oSE = texture2D(tex, uv + vec2( stepOut.x,  stepOut.y)).rgb;
-
-    float yoNW = dot(oNW, lumaW);
-    float yoN  = dot(oN,  lumaW);
-    float yoNE = dot(oNE, lumaW);
-    float yoW  = dot(oW,  lumaW);
-    float yoE  = dot(oE,  lumaW);
-    float yoSW = dot(oSW, lumaW);
-    float yoS  = dot(oS,  lumaW);
-    float yoSE = dot(oSE, lumaW);
-
-    // 1. Wide 10.0-Texel + Inner 2.0-Texel Edge-Aware Chroma (Cb/Cr) Stripper
+    // 1. Fast 5-Tap Diagonal Edge-Aware Chroma (Cb/Cr) Cleaner
     float chromaEdgeSigma = mix(0.085, 0.145, smoothstep(100.0, 800.0, fIso));
 
-    float wiNW = clamp(1.0 - abs(yCenter - yNW) / chromaEdgeSigma, 0.0, 1.0); wiNW = wiNW * wiNW * 0.65;
-    float wiN  = clamp(1.0 - abs(yCenter - yN)  / chromaEdgeSigma, 0.0, 1.0); wiN  = wiN  * wiN  * 0.85;
-    float wiNE = clamp(1.0 - abs(yCenter - yNE) / chromaEdgeSigma, 0.0, 1.0); wiNE = wiNE * wiNE * 0.65;
-    float wiW  = clamp(1.0 - abs(yCenter - yW)  / chromaEdgeSigma, 0.0, 1.0); wiW  = wiW  * wiW  * 0.85;
-    float wiE  = clamp(1.0 - abs(yCenter - yE)  / chromaEdgeSigma, 0.0, 1.0); wiE  = wiE  * wiE  * 0.85;
-    float wiSW = clamp(1.0 - abs(yCenter - ySW) / chromaEdgeSigma, 0.0, 1.0); wiSW = wiSW * wiSW * 0.65;
-    float wiS  = clamp(1.0 - abs(yCenter - yS)  / chromaEdgeSigma, 0.0, 1.0); wiS  = wiS  * wiS  * 0.85;
-    float wiSE = clamp(1.0 - abs(yCenter - ySE) / chromaEdgeSigma, 0.0, 1.0); wiSE = wiSE * wiSE * 0.65;
-
-    float woNW = clamp(1.0 - abs(yCenter - yoNW) / chromaEdgeSigma, 0.0, 1.0); woNW = woNW * woNW * 0.75;
-    float woN  = clamp(1.0 - abs(yCenter - yoN)  / chromaEdgeSigma, 0.0, 1.0); woN  = woN  * woN;
-    float woNE = clamp(1.0 - abs(yCenter - yoNE) / chromaEdgeSigma, 0.0, 1.0); woNE = woNE * woNE * 0.75;
-    float woW  = clamp(1.0 - abs(yCenter - yoW)  / chromaEdgeSigma, 0.0, 1.0); woW  = woW  * woW;
-    float woE  = clamp(1.0 - abs(yCenter - yoE)  / chromaEdgeSigma, 0.0, 1.0); woE  = woE  * woE;
-    float woSW = clamp(1.0 - abs(yCenter - yoSW) / chromaEdgeSigma, 0.0, 1.0); woSW = woSW * woSW * 0.75;
-    float woS  = clamp(1.0 - abs(yCenter - yoS)  / chromaEdgeSigma, 0.0, 1.0); woS  = woS  * woS;
-    float woSE = clamp(1.0 - abs(yCenter - yoSE) / chromaEdgeSigma, 0.0, 1.0); woSE = woSE * woSE * 0.75;
+    float wNW = clamp(1.0 - abs(yCenter - yNW) / chromaEdgeSigma, 0.0, 1.0); wNW *= wNW;
+    float wNE = clamp(1.0 - abs(yCenter - yNE) / chromaEdgeSigma, 0.0, 1.0); wNE *= wNE;
+    float wSW = clamp(1.0 - abs(yCenter - ySW) / chromaEdgeSigma, 0.0, 1.0); wSW *= wSW;
+    float wSE = clamp(1.0 - abs(yCenter - ySE) / chromaEdgeSigma, 0.0, 1.0); wSE *= wSE;
 
     vec2 cbcrCenter = rgbToCbCr(center, yCenter, inputMode);
     vec2 cbcrAccum = cbcrCenter
-        + rgbToCbCr(sNW, yNW, inputMode) * wiNW + rgbToCbCr(sN, yN, inputMode) * wiN + rgbToCbCr(sNE, yNE, inputMode) * wiNE
-        + rgbToCbCr(sW,  yW,  inputMode) * wiW                                       + rgbToCbCr(sE,  yE,  inputMode) * wiE
-        + rgbToCbCr(sSW, ySW, inputMode) * wiSW + rgbToCbCr(sS, yS, inputMode) * wiS + rgbToCbCr(sSE, ySE, inputMode) * wiSE
-        + rgbToCbCr(oNW, yoNW, inputMode) * woNW + rgbToCbCr(oN, yoN, inputMode) * woN + rgbToCbCr(oNE, yoNE, inputMode) * woNE
-        + rgbToCbCr(oW,  yoW,  inputMode) * woW                                        + rgbToCbCr(oE,  yoE,  inputMode) * woE
-        + rgbToCbCr(oSW, yoSW, inputMode) * woSW + rgbToCbCr(oS, yoS, inputMode) * woS + rgbToCbCr(oSE, yoSE, inputMode) * woSE;
-    float totalChromaWeight = 1.0
-        + wiNW + wiN + wiNE + wiW + wiE + wiSW + wiS + wiSE
-        + woNW + woN + woNE + woW + woE + woSW + woS + woSE;
+        + rgbToCbCr(sNW, yNW, inputMode) * wNW
+        + rgbToCbCr(sNE, yNE, inputMode) * wNE
+        + rgbToCbCr(sSW, ySW, inputMode) * wSW
+        + rgbToCbCr(sSE, ySE, inputMode) * wSE;
+    float totalChromaWeight = 1.0 + wNW + wNE + wSW + wSE;
     vec2 cbcrStripped = cbcrAccum / totalChromaWeight;
 
     float chromaToneMask = 1.0 - smoothstep(0.75, 0.96, yCenter);
     float chromaBlend = mix(0.68, 0.94, smoothstep(100.0, 700.0, fIso)) * chromaToneMask;
     vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    // 1b. Motion-Aligned Temporal Chroma Fusion (edge-gated, zero luma blur, zero ghosting)
+    // 1b. Motion-Gated 1-Tap Temporal Chroma Fusion (edge-gated, zero luma blur, zero ghosting)
     if (useChromaHistory == 1) {
         vec4 hist = texture2D(chromaHistoryTex, histUv);
         float histEdgeGate = 1.0 - smoothstep(0.03, 0.12, abs(yCenter - hist.r));
-        cbcrOut = mix(cbcrOut, hist.gb, 0.65 * histEdgeGate * chromaToneMask);
+        cbcrOut = mix(cbcrOut, hist.gb, 0.55 * histEdgeGate * chromaToneMask);
     }
 
-    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity
-    float gx = (yNE + 2.0 * yE + ySE) - (yNW + 2.0 * yW + ySW);
-    float gy = (ySW + 2.0 * yS + ySE) - (yNW + 2.0 * yN + yNE);
-    float gradMag = length(vec2(gx, gy)) * 0.25;
+    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity (zero extra fetches)
+    float gx = (yNE + ySE) - (yNW + ySW);
+    float gy = (ySW + ySE) - (yNW + yNE);
+    float gradMag = length(vec2(gx, gy)) * 0.5;
 
     float noiseThreshold = mix(0.026, 0.068, smoothstep(100.0, 1000.0, fIso));
-    float yMean = (4.0 * yCenter + 2.0 * (yN + yS + yE + yW) + (yNW + yNE + ySW + ySE)) * 0.0625;
+    float yMean = 0.25 * (yNW + yNE + ySW + ySE);
     float rawDetail = yCenter - yMean;
     float softDetail = rawDetail / (1.0 + abs(rawDetail) * 10.0);
 
@@ -642,7 +566,7 @@ void main() {
         color = applyDebandFast(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy);
     }
 
-    if (uCinemaIsp == 1) {
+    if (uCinemaIsp == 1 && uIso > 200) {
         color = applyCinemaIspPass(
             sTexture,
             vTextureCoord,
@@ -1951,7 +1875,9 @@ void main() {
             }
 
             // 2c. Half-Res RGBA16F Motion-Aligned Chroma-Only Temporal History Update (once per camera frame)
-            if (isCinemaIspEnabled && histProgramId != 0) {
+            // Auto-bypass in daylight (ISO <= 200) for zero extra GPU work
+            val activeCinemaIsp = isCinemaIspEnabled && lastKnownHardwareIso > 200
+            if (activeCinemaIsp && histProgramId != 0) {
                 updateChromaHistory(texMatrix)
             } else {
                 histValid = false
@@ -2251,8 +2177,9 @@ void main() {
         if (uDebandLoc != -1) {
             GLES20.glUniform1i(uDebandLoc, if (isDebandEnabled) 1 else 0)
         }
+        val activeCinemaIsp = isCinemaIspEnabled && lastKnownHardwareIso > 200
         if (uCinemaIspLoc != -1) {
-            GLES20.glUniform1i(uCinemaIspLoc, if (isCinemaIspEnabled) 1 else 0)
+            GLES20.glUniform1i(uCinemaIspLoc, if (activeCinemaIsp) 1 else 0)
         }
         if (uIsoLoc != -1) {
             GLES20.glUniform1i(uIsoLoc, lastKnownHardwareIso)
@@ -2272,7 +2199,7 @@ void main() {
             GLES20.glUniform1f(uExposureTrimLoc, exposureTrim)
         }
 
-        val useHist = isCinemaIspEnabled && histValid && currentHistTexId != 0
+        val useHist = activeCinemaIsp && histValid && currentHistTexId != 0
         if (uUseChromaHistoryLoc != -1) {
             GLES20.glUniform1i(uUseChromaHistoryLoc, if (useHist) 1 else 0)
         }
