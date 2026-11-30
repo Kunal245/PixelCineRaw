@@ -132,6 +132,7 @@ uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL &
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
 uniform int uCinemaIsp;  // 0 = off, 1 = on (10-texel chroma stripper, dark-current balancer, edge clarity, filmic shoulder)
 uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth ISO-scaled ISP behavior
+uniform int uMaxIso;     // Active physical sensor SENSOR_INFO_SENSITIVITY_RANGE.upper for per-lens normalization
 uniform float uFrameSeed; // Temporal blue-noise phase seed in [0, 1)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
@@ -457,17 +458,18 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
 
 // Color-Preserving Dark-Current Pedestal Balancer:
 // Preserves 100% of luminance/brightness (never multiplies minC or yLin down -> zero crushed night shadows)
-// and keeps 100% of dim-object color (yLin >= 0.0085 -> zero monochrome desaturation),
-// while capping only excess single-channel red/blue dark-current spikes above minC for yLin < 0.0085.
-vec3 applyDarkCurrentBalancer(vec3 linearRgb, int iso) {
+// and keeps 100% of dim-object color (yLin >= 0.0115 -> zero monochrome desaturation),
+// while capping excess single-channel red/blue dark-current spikes below 0.0045-0.0115 normalized by per-lens max ISO.
+vec3 applyDarkCurrentBalancer(vec3 linearRgb, int iso, int maxIso) {
     float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
-    float isoFactor = smoothstep(450.0, 1400.0, float(iso));
-    if (isoFactor <= 0.0 || yLin >= 0.0085) {
+    float isoNorm = float(iso) / max(float(maxIso), 800.0);
+    float isoFactor = smoothstep(0.25, 0.72, isoNorm);
+    if (isoFactor <= 0.0 || yLin >= 0.0115) {
         return linearRgb;
     }
     float minC = min(linearRgb.r, min(linearRgb.g, linearRgb.b));
     vec3 excessChroma = max(linearRgb - vec3(minC), vec3(0.0));
-    return vec3(minC) + excessChroma * mix(1.0, smoothstep(0.0005, 0.0085, yLin), isoFactor);
+    return vec3(minC) + excessChroma * mix(1.0, smoothstep(0.0045, 0.0115, yLin), isoFactor);
 }
 
 void main() {
@@ -486,7 +488,7 @@ void main() {
     vec3 balancedLinear = vec3(0.0);
     bool hasLinearBalanced = false;
     if (uCinemaIsp == 1) {
-        balancedLinear = applyDarkCurrentBalancer(pow(max(vec3(0.0), color), vec3(2.2)), uIso);
+        balancedLinear = applyDarkCurrentBalancer(pow(max(vec3(0.0), color), vec3(2.2)), uIso, uMaxIso);
         color = pow(max(vec3(0.0), balancedLinear), vec3(1.0 / 2.2));
         hasLinearBalanced = true;
     }
@@ -604,6 +606,7 @@ void main() {
     private var uDebandLoc: Int = -1
     private var uCinemaIspLoc: Int = -1
     private var uIsoLoc: Int = -1
+    private var uMaxIsoLoc: Int = -1
     private var uFrameSeedLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
     private var frameNoiseCounter: Int = 0
@@ -768,6 +771,13 @@ void main() {
     var currentSensorIso: Int = 100
 
     private var lastKnownHardwareIso: Int = 100
+
+    @Volatile
+    private var sensorMaxIso: Int = 3200
+
+    fun setSensorMaxIso(maxIso: Int) {
+        sensorMaxIso = maxOf(800, maxIso)
+    }
 
     @Volatile
     var exposureTrim: Float = 1.0f
@@ -1301,6 +1311,7 @@ void main() {
         uDebandLoc = GLES20.glGetUniformLocation(programId, "uDeband")
         uCinemaIspLoc = GLES20.glGetUniformLocation(programId, "uCinemaIsp")
         uIsoLoc = GLES20.glGetUniformLocation(programId, "uIso")
+        uMaxIsoLoc = GLES20.glGetUniformLocation(programId, "uMaxIso")
         uFrameSeedLoc = GLES20.glGetUniformLocation(programId, "uFrameSeed")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
 
@@ -1839,6 +1850,9 @@ void main() {
         }
         if (uIsoLoc != -1) {
             GLES20.glUniform1i(uIsoLoc, lastKnownHardwareIso)
+        }
+        if (uMaxIsoLoc != -1) {
+            GLES20.glUniform1i(uMaxIsoLoc, sensorMaxIso)
         }
         if (uFrameSeedLoc != -1) {
             GLES20.glUniform1f(uFrameSeedLoc, currentFrameSeed)

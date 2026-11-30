@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.2.2] — 2026-11-30
+
+### Per-Lens Normalized ISO (`uMaxIso`) & Sub-Pedestal Dark-Current Floor (`Camera2Controller.kt` & `HlgGlRenderer.kt`)
+- **Per-Lens `uMaxIso` Normalization:** Pushed the active physical sensor's `SENSOR_INFO_SENSITIVITY_RANGE.upper` (`uMaxIso`) from `Camera2Controller.kt` into `HlgGlRenderer.kt` across session startup, `0.5×`/`1×`/`2×` lens switching, zoom crossover, camera flips, and live `CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` telemetry.
+- **Full `0.5×` Ultrawide & `1×` Main Protection:** Updated `applyDarkCurrentBalancer` to compute sensor-normalized ISO (`isoNorm = float(iso) / max(float(maxIso), 800.0)`, `isoFactor = smoothstep(0.25, 0.72, isoNorm)`) so `0.5×` ultrawide at its `ISO 804` ceiling (`isoNorm = 1.0`) gets **100% full protection** matching `1×` main at `ISO 1866`.
+- **Full Sub-Pedestal Flat Floor (`0.0045–0.0115`):** Updated the dark-current ramp to `smoothstep(0.0045, 0.0115, yLin)` so 100% of dark-current spikes below `0.0045` flatten cleanly to `minC` without crushing night shadow brightness or desaturating dim colors (`yLin >= 0.0115`).
+
+---
+
 ## [v2.2.1] — 2026-11-30
 
 ### Zero-Ghosting Pipeline & Dark-Current Balancer Ceiling (`0.0085`) (`HlgGlRenderer.kt`)

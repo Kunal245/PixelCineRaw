@@ -614,6 +614,7 @@ class Camera2Controller(
                 val activeRange = getActiveSensorIsoRange()
                 it.minSensorIso = activeRange.lower.toFloat()
                 it.maxSensorIso = minOf(_state.value.autoIsoCap.toFloat(), activeRange.upper.toFloat())
+                it.setSensorMaxIso(activeRange.upper)
                 it.setDeband(_state.value.isDebandEnabled)
                 val lutMode = when (_state.value.lutPreset) {
                     LutPreset.OFF -> 0
@@ -627,6 +628,7 @@ class Camera2Controller(
                 hlgGlRenderer = it
             }
             renderer.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
+            renderer.setSensorMaxIso(getActiveSensorIsoRange().upper)
 
             if (!renderer.isReady) {
                 renderer.initialize(
@@ -1169,6 +1171,20 @@ class Camera2Controller(
                     hlgGlRenderer?.timestampIsoMap?.put(frameTimestampNs, lastIso!!)
                 }
             }
+            val activePhysId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            } else null
+            var activePhysMaxIso: Int? = null
+            if (activePhysId != null) {
+                for (i in _probedSensors.indices) {
+                    val probed = _probedSensors[i]
+                    if (probed.cameraId == activePhysId) {
+                        activePhysMaxIso = probed.isoRange.upper
+                        break
+                    }
+                }
+            }
+            hlgGlRenderer?.setSensorMaxIso(activePhysMaxIso ?: getActiveSensorIsoRange().upper)
 
             // If transitioning between physical lenses, first captured frame marks completion
             if (_state.value.isTransitioningLens) {
@@ -1263,6 +1279,7 @@ class Camera2Controller(
             }
             pendingZoomRatio.set(targetZoom)
             val isoRange = getActiveSensorIsoRange()
+            hlgGlRenderer?.setSensorMaxIso(isoRange.upper)
             if (_state.value.iso !in isoRange.lower..isoRange.upper) {
                 val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
                 _state.update { it.copy(iso = clamped) }
@@ -1317,6 +1334,7 @@ class Camera2Controller(
         pendingZoomRatio.set(clampedZoom)
 
         val isoRange = getActiveSensorIsoRange()
+        hlgGlRenderer?.setSensorMaxIso(isoRange.upper)
         if (_state.value.iso !in isoRange.lower..isoRange.upper) {
             val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
             _state.update { it.copy(iso = clamped) }
@@ -1373,6 +1391,7 @@ class Camera2Controller(
         pendingZoomRatio.set(clampedZoom)
 
         val isoRange = getActiveSensorIsoRange()
+        hlgGlRenderer?.setSensorMaxIso(isoRange.upper)
         if (_state.value.iso !in isoRange.lower..isoRange.upper) {
             val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
             _state.update { it.copy(iso = clamped) }
@@ -2506,6 +2525,7 @@ class Camera2Controller(
 
         hlgGlRenderer?.setCameraOrientation(targetIsFront, targetSpec.sensorOrientation)
         hlgGlRenderer?.setTargetFps(safeFps)
+        hlgGlRenderer?.setSensorMaxIso(targetSpec.isoRange.upper)
         openCamera(targetSpec.cameraId)
     }
 
