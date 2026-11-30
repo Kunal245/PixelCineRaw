@@ -4,6 +4,13 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.5] — 2026-11-30
+
+### ISO-Scaled Deep-Shadow Neutralizer Ceiling (`HlgGlRenderer.kt`)
+- **Covered-Lens & High-ISO Pedestal Fix:** Scaled the deep-shadow chroma neutralizer threshold smoothly with `uIso` (`neutralCeil = mix(0.08, 0.22, smoothstep(300.0, 1500.0, fIso))`) so daylight dark objects keep full color (`< 0.08`) while high-ISO indoor/covered-lens pedestal noise (`luma < 0.22`) neutralizes to clean charcoal/black with zero purple/red corner tint.
+
+---
+
 ## [v2.1.4] — 2026-11-30
 
 ### 10-Texel Cinema Chroma Stripper & Deep-Shadow Tint Neutralizer (`HlgGlRenderer.kt`)

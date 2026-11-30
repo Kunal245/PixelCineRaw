@@ -377,9 +377,11 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
     float chromaBlend = mix(0.78, 0.98, smoothstep(100.0, 600.0, fIso)) * chromaToneMask;
     vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    // 2. Deep-Shadow Chroma Neutralizer (luma < 0.09): kills reddish/magenta sensor shadow tint
-    float shadowDepth = 1.0 - smoothstep(0.015, 0.09, yCenter);
-    float isoShadowScale = mix(0.60, 0.94, smoothstep(100.0, 800.0, fIso));
+    // 2. Deep-Shadow Chroma Neutralizer (ISO-scaled ceiling 0.08 -> 0.22): eliminates covered-lens & shadow purple/red tint
+    float neutralCeil = mix(0.08, 0.22, smoothstep(300.0, 1500.0, fIso));
+    float neutralStart = neutralCeil * 0.65;
+    float shadowDepth = 1.0 - smoothstep(neutralStart, neutralCeil, yCenter);
+    float isoShadowScale = mix(0.60, 0.96, smoothstep(100.0, 1200.0, fIso));
     float shadowNeutralWeight = shadowDepth * isoShadowScale;
     cbcrOut = mix(cbcrOut, vec2(0.0), shadowNeutralWeight);
 
