@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.6] — 2026-11-30
+
+### High-ISO Black-Level Toe & Subtle Shadow Grain (`HlgGlRenderer.kt`)
+- **Gentle High-ISO Black-Level Toe:** Added an ISO-scaled sensor pedestal toe (`y * smoothstep(0.008, 0.048, y)` scaled by `smoothstep(500.0, 1400.0, fIso)`) so covered-lens and pitch-black areas settle cleanly into deep, rich black (`0.0`) instead of lifted gray pedestal haze.
+- **60% Softer Shadow De-Banding Grain:** Reduced monochrome blue-noise grain amplitude (`0.0012–0.0030`) so shadow de-banding stays completely invisible as speckles in near-black frames.
+
+---
+
 ## [v2.1.5] — 2026-11-30
 
 ### ISO-Scaled Deep-Shadow Neutralizer Ceiling (`HlgGlRenderer.kt`)

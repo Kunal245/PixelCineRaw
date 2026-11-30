@@ -437,11 +437,17 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
             ign(pSeed - vec2(0.0, 1.0))
         );
         float blueNoise = clamp((nCenter - nAvg) * 1.414, -1.0, 1.0);
-        float grainAmp = mix(0.0030, 0.0075, smoothstep(100.0, 1200.0, fIso));
+        float grainAmp = mix(0.0012, 0.0030, smoothstep(100.0, 1200.0, fIso));
         yOut += blueNoise * grainAmp * shadowBandMask;
     }
 
-    return yCbCrToRgb(clamp(yOut, 0.0, 1.0), cbcrOut);
+    yOut = clamp(yOut, 0.0, 1.0);
+    // Gentle high-ISO sensor black-level toe: settles lifted dark pedestal noise into rich black (0.0)
+    float toeStrength = smoothstep(500.0, 1400.0, fIso);
+    float toeCurve = smoothstep(0.008, 0.048, yOut);
+    yOut = mix(yOut, yOut * toeCurve, toeStrength);
+
+    return yCbCrToRgb(yOut, cbcrOut);
 }
 
 // C1-continuous filmic highlight shoulder roll-off above 0.78 luminance
