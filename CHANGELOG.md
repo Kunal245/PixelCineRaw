@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.1] — 2026-11-30
+
+### Consistent Hybrid Cinema ISP & Continuous ISO-Scaled Shader Clean
+- **Static Hardware Pipeline in `ISP: CINEMA` (`Camera2Controller.kt`):** Eliminated mid-shot `ISO > 250` `NOISE_REDUCTION_MODE` switching and the 500ms cooldown timer so `ISP: CINEMA` maintains a single, rock-solid look across all lighting conditions (`EDGE_MODE_OFF`, `NOISE_REDUCTION_MODE_FAST`, `SHADING_MODE_HIGH_QUALITY`, `COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY`, `HOT_PIXEL_MODE_HIGH_QUALITY`).
+- **Continuous ISO-Scaled Shadow Chroma Clean (`HlgGlRenderer.kt`):** Added live `uIso` uniform driven from frame-accurate `SENSOR_SENSITIVITY` and modulated `applyShadowChromaClean` with `smoothstep(150.0, 800.0, float(uIso))` so shadow chroma cleaning blends imperceptibly as ISO rises with zero visual pop.
+
+---
+
 ## [v2.1.0] — 2026-11-30
 
 ### ISO-Adaptive Hybrid Cinema ISP & GL Shader Pipeline

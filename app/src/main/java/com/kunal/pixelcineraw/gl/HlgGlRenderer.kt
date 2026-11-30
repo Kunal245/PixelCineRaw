@@ -130,7 +130,8 @@ uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HD
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
-uniform int uCinemaIsp;  // 0 = off, 1 = on (luma-preserving shadow chroma clean + filmic highlight shoulder)
+uniform int uCinemaIsp;  // 0 = off, 1 = on (ISO-scaled shadow chroma clean + filmic highlight shoulder)
+uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth shadow chroma weighting
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
 varying vec2 vTextureCoord;
@@ -271,9 +272,15 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord) {
     return max(vec3(0.0), color + vec3(dither));
 }
 
-// Luma-preserving shadow chroma clean (active only when uCinemaIsp == 1 and luma < 0.18)
-// Suppresses high-frequency R/B chroma speckles in deep shadows while keeping 100% of luminance (Y) sharpness intact.
-vec3 applyShadowChromaClean(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord) {
+// Luma-preserving shadow chroma clean (active when uCinemaIsp == 1 and luma < 0.18)
+// Scales smoothly across ISO via smoothstep(150.0, 800.0, float(iso)) with zero abrupt transition,
+// suppressing high-frequency R/B chroma speckles while keeping 100% of luminance (Y) sharpness intact.
+vec3 applyShadowChromaClean(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso) {
+    float isoWeight = smoothstep(150.0, 800.0, float(iso));
+    if (isoWeight <= 0.001) {
+        return center;
+    }
+
     float yCenter = dot(center, vec3(0.2126, 0.7152, 0.0722));
     if (yCenter >= 0.18 || texelSize.x <= 0.0 || texelSize.y <= 0.0) {
         return center;
@@ -307,7 +314,7 @@ vec3 applyShadowChromaClean(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec
 
     vec3 cClean = cAccum / totalWeight;
     float shadowBlend = clamp((0.18 - yCenter) / 0.15, 0.0, 1.0);
-    shadowBlend = shadowBlend * shadowBlend * (3.0 - 2.0 * shadowBlend) * 0.65;
+    shadowBlend = shadowBlend * shadowBlend * (3.0 - 2.0 * shadowBlend) * 0.65 * isoWeight;
 
     return clamp(vec3(yCenter) + mix(cCenter, cClean, shadowBlend), 0.0, 1.0);
 }
@@ -336,7 +343,7 @@ void main() {
     }
 
     if (uCinemaIsp == 1) {
-        color = applyShadowChromaClean(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy);
+        color = applyShadowChromaClean(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso);
     }
 
     // 3D LUT Simulation pass
@@ -442,6 +449,7 @@ void main() {
     private var uLutPresetLoc: Int = -1
     private var uDebandLoc: Int = -1
     private var uCinemaIspLoc: Int = -1
+    private var uIsoLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
 
     // Single-Pass 10-bit GL_RGB10_A2 FBO & Pass-Through Blit Shader
@@ -599,6 +607,9 @@ void main() {
     private var autoIsoTargetIso: Float = 100f
     private val AUTO_ISO_GLIDE_DURATION_NS: Long = 1_500_000_000L // 1.5 seconds
 
+    @Volatile
+    var currentSensorIso: Int = 100
+
     private var lastKnownHardwareIso: Int = 100
 
     @Volatile
@@ -612,6 +623,9 @@ void main() {
     fun setManualIso(iso: Float) {
         isAutoIsoGliding = false
         desiredContinuousIso = iso
+        val roundedIso = Math.round(iso)
+        currentSensorIso = roundedIso
+        lastKnownHardwareIso = roundedIso
         exposureTrim = 1.0f
     }
 
@@ -1121,6 +1135,7 @@ void main() {
         uLutPresetLoc = GLES20.glGetUniformLocation(programId, "uLutPreset")
         uDebandLoc = GLES20.glGetUniformLocation(programId, "uDeband")
         uCinemaIspLoc = GLES20.glGetUniformLocation(programId, "uCinemaIsp")
+        uIsoLoc = GLES20.glGetUniformLocation(programId, "uIso")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
@@ -1410,7 +1425,14 @@ void main() {
             st.getTransformMatrix(texMatrix)
             val frameTs = st.timestamp
 
-            // 2b. Frame-Locked 60fps Continuous S-Curve Auto-ISO & SENSOR_TIMESTAMP Gain Matching
+            // 2b. Frame-Locked Hardware ISO Lookup & Continuous S-Curve Auto-ISO Gain Matching
+            val matchedIso = timestampIsoMap.get(frameTs)
+            if (matchedIso != null && matchedIso > 0) {
+                lastKnownHardwareIso = matchedIso
+            } else if (currentSensorIso > 0) {
+                lastKnownHardwareIso = currentSensorIso
+            }
+
             if (isAutoIsoEnabled) {
                 if (isAutoIsoGliding) {
                     val elapsedNs = System.nanoTime() - autoIsoGlideStartNs
@@ -1426,11 +1448,6 @@ void main() {
                     }
                 }
 
-                // Match exact hardware ISO of this specific frame buffer via SENSOR_TIMESTAMP
-                val matchedIso = timestampIsoMap.get(frameTs)
-                if (matchedIso != null && matchedIso > 0) {
-                    lastKnownHardwareIso = matchedIso
-                }
                 val actualIso = lastKnownHardwareIso
                 if (actualIso > 0) {
                     exposureTrim = (desiredContinuousIso / actualIso.toFloat()).coerceIn(0.70f, 1.45f)
@@ -1651,6 +1668,9 @@ void main() {
         }
         if (uCinemaIspLoc != -1) {
             GLES20.glUniform1i(uCinemaIspLoc, if (isCinemaIspEnabled) 1 else 0)
+        }
+        if (uIsoLoc != -1) {
+            GLES20.glUniform1i(uIsoLoc, lastKnownHardwareIso)
         }
         if (uTexelSizeLoc != -1) {
             val tw = maxOf(1, streamWidth).toFloat()

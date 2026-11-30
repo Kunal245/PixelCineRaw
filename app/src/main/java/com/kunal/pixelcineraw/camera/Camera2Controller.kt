@@ -121,8 +121,6 @@ class Camera2Controller(
     @Volatile private var currentEffectiveIso = _state.value.iso.toFloat()
     @Volatile private var lastAppliedIso = _state.value.iso
     @Volatile private var lastAppliedBoost = 100
-    @Volatile private var lastAppliedNrMode = -1
-    private var lastNrModeSwitchTimeMs = 0L
     private var isIsoCheckScheduled = false
 
     // Lock-free VSYNC Focus Sync State
@@ -1080,7 +1078,7 @@ class Camera2Controller(
         // 7. Tone Curves: High quality ISP tone-mapping across all modes for neutral white highlights
         builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
 
-        // 8. ISO-Adaptive Hybrid Cinema ISP vs Raw/Clean vs Stock Processing
+        // 8. Static Hybrid Cinema ISP vs Raw/Clean vs Stock Processing
         when (state.ispMode) {
             IspMode.CINEMA -> {
                 val edgeMode = when {
@@ -1090,14 +1088,14 @@ class Camera2Controller(
                 }
                 builder.set(CaptureRequest.EDGE_MODE, edgeMode)
 
-                val effectiveIsoForNr = if (state.isManualExposure && !state.isAutoIso) {
-                    currentEffectiveIso.roundToInt().coerceIn(spec.isoRange.lower, spec.isoRange.upper)
-                } else {
-                    (lastIso ?: state.iso).coerceIn(spec.isoRange.lower, spec.isoRange.upper)
+                val nrMode = when {
+                    spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                        CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                    spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
+                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
                 }
-                val nrMode = resolveCinemaNoiseReductionMode(spec, effectiveIsoForNr)
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
-                lastAppliedNrMode = nrMode
 
                 try {
                     builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
@@ -1122,7 +1120,6 @@ class Camera2Controller(
                     else -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                 }
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
-                lastAppliedNrMode = nrMode
 
                 try {
                     builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
@@ -1147,29 +1144,6 @@ class Camera2Controller(
                     CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                 }
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
-                lastAppliedNrMode = nrMode
-            }
-        }
-    }
-
-    private fun resolveCinemaNoiseReductionMode(spec: CameraSensorSpec, effectiveIso: Int): Int {
-        return if (effectiveIso <= 250) {
-            when {
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
-                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
-                    CaptureRequest.NOISE_REDUCTION_MODE_OFF
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
-                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
-                else -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            }
-        } else {
-            when {
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
-                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
-                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
-                else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
             }
         }
     }
@@ -1189,8 +1163,11 @@ class Camera2Controller(
             lastColorGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
 
             val frameTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP)
-            if (frameTimestampNs != null && lastIso != null) {
-                hlgGlRenderer?.timestampIsoMap?.put(frameTimestampNs, lastIso!!)
+            if (lastIso != null) {
+                hlgGlRenderer?.currentSensorIso = lastIso!!
+                if (frameTimestampNs != null) {
+                    hlgGlRenderer?.timestampIsoMap?.put(frameTimestampNs, lastIso!!)
+                }
             }
 
             // If transitioning between physical lenses, first captured frame marks completion
@@ -1259,35 +1236,6 @@ class Camera2Controller(
 
             if (hasPendingRamp) {
                 applyHardwareParametersRamping(force = false)
-            }
-
-            // ISO-Adaptive Cinema ISP: adapt NOISE_REDUCTION_MODE around ISO 250 in Auto ISO / Auto Exposure
-            val currentState = _state.value
-            val currentSpec = currentState.currentSensorSpec
-            val measuredIso = lastIso
-            if (currentState.ispMode == IspMode.CINEMA &&
-                isUsingHardwareAe &&
-                currentSpec != null &&
-                measuredIso != null
-            ) {
-                val targetNrMode = resolveCinemaNoiseReductionMode(currentSpec, measuredIso)
-                if (targetNrMode != lastAppliedNrMode && (nowMs - lastNrModeSwitchTimeMs >= 500L || lastAppliedNrMode == -1)) {
-                    lastAppliedNrMode = targetNrMode
-                    lastNrModeSwitchTimeMs = nowMs
-                    val builder = previewRequestBuilder
-                    val sessionRef = captureSession
-                    val handlerRef = cameraHandler
-                    if (builder != null && sessionRef != null && handlerRef != null) {
-                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, targetNrMode)
-                        if (!hasPendingRamp) {
-                            try {
-                                sessionRef.setRepeatingRequest(builder.build(), this, handlerRef)
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Failed to update Cinema ISP NR mode", e)
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -1539,14 +1487,6 @@ class Camera2Controller(
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, applyBase)
                 if (supportsBoost) {
                     builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
-                }
-                if (stateVal.ispMode == IspMode.CINEMA) {
-                    val targetNrMode = resolveCinemaNoiseReductionMode(spec, applyBase)
-                    if (targetNrMode != lastAppliedNrMode) {
-                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, targetNrMode)
-                        lastAppliedNrMode = targetNrMode
-                        lastNrModeSwitchTimeMs = SystemClock.uptimeMillis()
-                    }
                 }
                 lastAppliedIso = applyBase
                 lastAppliedBoost = 100
