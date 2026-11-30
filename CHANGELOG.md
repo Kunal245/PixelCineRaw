@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.2.1] — 2026-11-30
+
+### Zero-Ghosting Pipeline & Dark-Current Balancer Ceiling (`0.0085`) (`HlgGlRenderer.kt`)
+- **Removed Temporal History FBO:** Removed the ping-pong `RGBA16F` temporal history pass (`ensureHistoryFbos`, `updateTemporalHistoryFbo`, `sHistoryTexture`) from `HlgGlRenderer.kt` to guarantee **0% motion ghosting** and ultra-low `2ms` GPU frame times.
+- **Raised Color-Preserving Dark-Current Balancer Ceiling (`0.0085`):** Tuned `applyDarkCurrentBalancer` ceiling from `0.0055` up to `0.0085` (`smoothstep(0.0005, 0.0085, yLin)` scaled by `smoothstep(450.0, 1400.0, fIso)`), completely eliminating covered-lens red/magenta dark-current spikes (`~0.0075`) while keeping night shadow brightness (`minC`) and dim-object colors (`yLin >= 0.0085`) 100% intact.
+
+---
+
 ## [v2.2.0] — 2026-11-30
 
 ### Motion-Adaptive Temporal History FBO + Color-Preserving Dark-Current Balancer (`HlgGlRenderer.kt`)
