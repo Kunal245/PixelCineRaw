@@ -1,7 +1,6 @@
 package com.kunal.pixelcineraw.ui
 
 import android.content.res.Configuration
-import android.os.SystemClock
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -92,35 +91,6 @@ fun CinemaScreen(
         listOf(50, 80, 100, 120, 150, 180, 200, 240, 280)
     }
 
-    // 1Hz recording timer & 12Hz stereo VU UI throttle during recording
-    var throttledRecordingSeconds by remember { mutableLongStateOf(state.recordingTimeSeconds) }
-    var lastTimerUiUpdateMs by remember { mutableLongStateOf(0L) }
-    if (!state.isRecording) {
-        throttledRecordingSeconds = 0L
-        lastTimerUiUpdateMs = 0L
-    } else {
-        val nowMs = SystemClock.uptimeMillis()
-        if (state.recordingTimeSeconds != throttledRecordingSeconds || nowMs - lastTimerUiUpdateMs >= 1000L) {
-            throttledRecordingSeconds = state.recordingTimeSeconds
-            lastTimerUiUpdateMs = nowMs
-        }
-    }
-
-    var throttledAudioPeakL by remember { mutableFloatStateOf(state.audioPeakDbL) }
-    var throttledAudioPeakR by remember { mutableFloatStateOf(state.audioPeakDbR) }
-    var lastVuUiUpdateMs by remember { mutableLongStateOf(0L) }
-    if (!state.isRecording) {
-        throttledAudioPeakL = state.audioPeakDbL
-        throttledAudioPeakR = state.audioPeakDbR
-    } else {
-        val nowMs = SystemClock.uptimeMillis()
-        if (nowMs - lastVuUiUpdateMs >= 83L) {
-            throttledAudioPeakL = state.audioPeakDbL
-            throttledAudioPeakR = state.audioPeakDbR
-            lastVuUiUpdateMs = nowMs
-        }
-    }
-
     val configuration = LocalConfiguration.current
     val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
@@ -186,6 +156,7 @@ fun CinemaScreen(
         // 2. Full-Bleed Monitoring Overlays (hidden cleanly until toggled)
         MonitoringOverlays(
             state = state,
+            histogramDataFlow = viewModel.histogramData,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -217,16 +188,7 @@ fun CinemaScreen(
                             .size(7.dp)
                             .background(CinemaCrimson, CircleShape)
                     )
-                    val mins = throttledRecordingSeconds / 60
-                    val secs = throttledRecordingSeconds % 60
-                    Text(
-                        text = "%02d:%02d".format(mins, secs),
-                        color = CinemaWhite,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        style = TabularScreenStyle
-                    )
+                    CleanViewfinderTimerText(recordingTimerFlow = viewModel.recordingTimerSeconds)
                 } else {
                     Icon(
                         imageVector = Icons.Default.Visibility,
@@ -594,9 +556,8 @@ fun CinemaScreen(
                         activeDial = ActiveDial.NONE
                         isTopCapsuleExpanded = !isTopCapsuleExpanded
                     },
-                    recordingSeconds = throttledRecordingSeconds,
-                    peakL = throttledAudioPeakL,
-                    peakR = throttledAudioPeakR,
+                    recordingTimerFlow = viewModel.recordingTimerSeconds,
+                    audioLevelsFlow = viewModel.audioLevels,
                     onAutoShutterClick = { viewModel.cameraController.setAutoShutter() }
                 )
 
@@ -668,6 +629,21 @@ fun CinemaScreen(
             onToggleDeband = { viewModel.cameraController.setDeband(it) }
         )
     }
+}
+
+@Composable
+private fun CleanViewfinderTimerText(recordingTimerFlow: kotlinx.coroutines.flow.StateFlow<Long>) {
+    val recordingSeconds by recordingTimerFlow.collectAsStateWithLifecycle()
+    val mins = recordingSeconds / 60
+    val secs = recordingSeconds % 60
+    Text(
+        text = "%02d:%02d".format(mins, secs),
+        color = CinemaWhite,
+        fontWeight = FontWeight.Black,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        style = TabularScreenStyle
+    )
 }
 
 /**

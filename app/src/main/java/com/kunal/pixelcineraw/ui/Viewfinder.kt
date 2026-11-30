@@ -200,16 +200,6 @@ fun Viewfinder(
                 },
                 update = { view ->
                     surfaceViewRef = view
-                    view.setFullBleed(false)
-                    val curW = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
-                    val curH = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
-                    view.setAspectRatio(curW, curH)
-                    view.applyColorProfileSurfaceState(
-                        profile = state.colorProfile,
-                        isRecording = state.isRecording,
-                        targetFps = state.targetFps
-                    )
-                    view.display?.rotation?.let { viewModel.cameraController.setDisplayRotation(it) }
                 }
             )
 

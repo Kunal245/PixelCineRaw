@@ -90,81 +90,14 @@ class HlgGlRenderer(private val context: Context? = null) {
 
         private const val VERTEX_SHADER_CODE = """
 uniform mat4 uSTMatrix;
-uniform mat4 uHistMatrix;
 uniform mat4 uAspectMatrix;
 attribute vec4 aPosition;
 attribute vec4 aTextureCoord;
 varying vec2 vTextureCoord;
-varying vec2 vHistTexCoord;
 
 void main() {
     gl_Position = aPosition;
     vTextureCoord = (uSTMatrix * uAspectMatrix * aTextureCoord).xy;
-    vHistTexCoord = (uHistMatrix * uAspectMatrix * aTextureCoord).xy;
-}
-"""
-
-        private const val HIST_VERTEX_SHADER_CODE = """
-uniform mat4 uSTMatrix;
-attribute vec4 aPosition;
-attribute vec4 aTextureCoord;
-varying vec2 vOesCoord;
-varying vec2 vHistCoord;
-
-void main() {
-    gl_Position = aPosition;
-    vOesCoord = (uSTMatrix * aTextureCoord).xy;
-    vHistCoord = aTextureCoord.xy;
-}
-"""
-
-        private const val HIST_FRAGMENT_SHADER_CODE = """
-#extension GL_OES_EGL_image_external : require
-precision highp float;
-
-uniform samplerExternalOES sOesTexture;
-uniform sampler2D sPrevHistory;
-uniform int uHasPrev;
-uniform int uIso;
-uniform int uMaxIso;
-uniform int uInputRangeMode; // 0 = STANDARD Rec.709, 1 = BT.2020 HLG10, 2 = BT.2020 PQ
-uniform vec2 uOesTexelSize;
-uniform vec2 uHistTexelSize;
-varying vec2 vOesCoord;
-varying vec2 vHistCoord;
-
-const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
-const vec3 LUMA_2020 = vec3(0.2627, 0.6780, 0.0593);
-
-vec2 rgbToCbCr(vec3 rgb, float y, int inputMode) {
-    if (inputMode > 0) {
-        return vec2((rgb.b - y) / 1.8814, (rgb.r - y) / 1.4746);
-    }
-    return vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
-}
-
-void main() {
-    vec3 lumaW = (uInputRangeMode > 0) ? LUMA_2020 : LUMA_709;
-    vec3 c0 = texture2D(sOesTexture, vOesCoord).rgb;
-    float y0 = dot(c0, lumaW);
-    vec2 cbcr0 = rgbToCbCr(c0, y0, uInputRangeMode);
-
-    if (uHasPrev == 0) {
-        gl_FragColor = vec4(y0, cbcr0.x, cbcr0.y, 1.0);
-        return;
-    }
-
-    // Ultra-fast 1-tap direct center history fetch gated by luma & chroma motion deltas (zero ghosting)
-    vec4 prev = texture2D(sPrevHistory, vHistCoord);
-    float isoNorm = float(uIso) / max(float(uMaxIso), 800.0);
-    float lumaGate = 1.0 - smoothstep(0.035, 0.085, abs(y0 - prev.r));
-    float chromaGate = 1.0 - smoothstep(0.045, 0.130, length(cbcr0 - prev.gb));
-    float lowLightBoost = 1.0 - smoothstep(0.18, 0.42, y0);
-    float isoChromaStrength = mix(0.35, 0.68, clamp(smoothstep(0.10, 0.70, isoNorm) * (0.65 + 0.35 * lowLightBoost), 0.0, 1.0));
-    float alpha = isoChromaStrength * lumaGate * chromaGate;
-
-    vec2 cbcrOut = mix(cbcr0, prev.gb, alpha);
-    gl_FragColor = vec4(y0, cbcrOut.x, cbcrOut.y, 1.0);
 }
 """
 
@@ -195,21 +128,18 @@ void main() {
 precision highp float;
 
 uniform samplerExternalOES sTexture;
-uniform sampler2D sChromaHistory;
-uniform int uUseChromaHistory; // 0 = off, 1 = on (half-res motion-aligned chroma history)
 uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HDR10+ PQ
 uniform int uInputRangeMode; // 0 = STANDARD Rec.709, 1 = BT.2020 HLG10, 2 = BT.2020 PQ
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
-uniform int uCinemaIsp;  // 0 = off, 1 = on (motion-aligned + 10-texel chroma stripper, grain-preserving luma, edge clarity)
+uniform int uCinemaIsp;  // 0 = off, 1 = on (lightweight single-tap ISP + color science + sub-0.028 neutralizer)
 uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth ISO-scaled ISP behavior
 uniform int uMaxIso;     // Active physical sensor SENSOR_MAX_ANALOG_SENSITIVITY for per-lens normalization
-uniform float uFrameSeed; // Temporal blue-noise phase seed in [0, 1)
+uniform float uFrameSeed; // Temporal phase seed in [0, 1)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
 varying vec2 vTextureCoord;
-varying vec2 vHistTexCoord;
 
 // Rec.709 to Rec.2020 3x3 color conversion matrix (column-major in GLSL)
 const mat3 REC709_TO_REC2020 = mat3(
@@ -410,122 +340,26 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord, float amp) {
     return max(vec3(0.0), color + vec3(dither));
 }
 
-// Rec.709 / Rec.2020 RGB <-> YCbCr conversion (keeps luminance Y sharp during chroma stripping)
 const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
 
-vec2 rgbToCbCr(vec3 rgb, float y, int inputMode) {
-    if (inputMode > 0) {
-        return vec2((rgb.b - y) / 1.8814, (rgb.r - y) / 1.4746);
-    }
-    return vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
-}
-
-vec3 yCbCrToRgb(float y, vec2 cbcr, int inputMode) {
-    if (inputMode > 0) {
-        float r = y + 1.4746 * cbcr.y;
-        float g = y - 0.164553 * cbcr.x - 0.571353 * cbcr.y;
-        float b = y + 1.8814 * cbcr.x;
-        return clamp(vec3(r, g, b), 0.0, 1.0);
-    }
-    float r = y + 1.5748 * cbcr.y;
-    float g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;
-    float b = y + 1.8556 * cbcr.x;
-    return clamp(vec3(r, g, b), 0.0, 1.0);
-}
-
-// Reference-grade Apple/Cinema ISP pass (thermal-optimized 5-tap diagonal + 1-tap temporal):
-// 1. 4 diagonal +/-4.5-texel edge-aware Cb/Cr taps (zero exp(), 5 total samples) + 1-tap temporal fusion (alpha <= 0.62)
-// 2. 100% crisp grain-preserving optical luminance Y with subtle halo-free structural edge clarity
-// 3. Post-neighbor sub-floor dark-current neutralizer (< 0.028 only; full shadow color preserved above 0.028)
+// Lightweight Single-Tap Cinema ISP pass (0 extra texture fetches, zero ping-pong FBOs):
+// Preserves 100% optical sharpness & natural shadow colors (> 0.028) while neutralizing pitch-black dark current (< 0.028).
 vec3 applyCinemaIspPass(
-    samplerExternalOES tex,
-    vec2 uv,
-    vec2 texelSize,
     vec3 center,
     int iso,
     int maxIso,
-    sampler2D chromaHistoryTex,
-    vec2 histUv,
-    int useChromaHistory,
     int inputMode,
     out float yLocalOut
 ) {
     vec3 lumaW = (inputMode > 0) ? LUMA_2020 : LUMA_709;
     float yCenter = dot(center, lumaW);
-    if (texelSize.x <= 0.0 || texelSize.y <= 0.0) {
-        yLocalOut = yCenter;
-        return center;
-    }
+    yLocalOut = yCenter;
 
-    vec2 stepDiag = texelSize * 4.5;
     float fIso = float(iso);
     float isoNorm = fIso / max(float(maxIso), 800.0);
-
-    // 4 diagonal +/-4.5 texel samples (5 total samples including center)
-    vec3 sNW = texture2D(tex, uv + vec2(-stepDiag.x, -stepDiag.y)).rgb;
-    vec3 sNE = texture2D(tex, uv + vec2( stepDiag.x, -stepDiag.y)).rgb;
-    vec3 sSW = texture2D(tex, uv + vec2(-stepDiag.x,  stepDiag.y)).rgb;
-    vec3 sSE = texture2D(tex, uv + vec2( stepDiag.x,  stepDiag.y)).rgb;
-
-    float yNW = dot(sNW, lumaW);
-    float yNE = dot(sNE, lumaW);
-    float ySW = dot(sSW, lumaW);
-    float ySE = dot(sSE, lumaW);
-
-    // Smooth local luminance estimate from center + 4 diagonal taps (0 extra fetches)
-    yLocalOut = 0.2 * (yCenter + yNW + yNE + ySW + ySE);
-
-    // 1. Fast 5-Tap Diagonal Edge-Aware Chroma (Cb/Cr) Filter (zero exp() ALU overhead)
-    float wNW = max(0.0, 1.0 - abs(yNW - yCenter) * 16.0);
-    float wNE = max(0.0, 1.0 - abs(yNE - yCenter) * 16.0);
-    float wSW = max(0.0, 1.0 - abs(ySW - yCenter) * 16.0);
-    float wSE = max(0.0, 1.0 - abs(ySE - yCenter) * 16.0);
-
-    vec2 cbcrCenter = rgbToCbCr(center, yCenter, inputMode);
-    vec2 cbcrAccum = cbcrCenter
-        + rgbToCbCr(sNW, yNW, inputMode) * wNW
-        + rgbToCbCr(sNE, yNE, inputMode) * wNE
-        + rgbToCbCr(sSW, ySW, inputMode) * wSW
-        + rgbToCbCr(sSE, ySE, inputMode) * wSE;
-    float totalChromaWeight = 1.0 + wNW + wNE + wSW + wSE;
-    vec2 cbcrStripped = cbcrAccum / totalChromaWeight;
-
-    float chromaToneMask = 1.0 - smoothstep(0.75, 0.96, yCenter);
-    float chromaBlend = mix(0.68, 0.94, smoothstep(100.0, 700.0, fIso)) * chromaToneMask;
-    vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
-
-    // 1b. Motion-Gated 1-Tap Temporal Chroma Fusion (alpha up to 0.62, edge-gated, zero ghosting)
-    if (useChromaHistory == 1) {
-        vec4 hist = texture2D(chromaHistoryTex, histUv);
-        float histEdgeGate = 1.0 - smoothstep(0.035, 0.095, abs(yCenter - hist.r));
-        float histChromaGate = 1.0 - smoothstep(0.045, 0.140, length(cbcrOut - hist.gb));
-        float temporalAlpha = mix(0.32, 0.62, smoothstep(0.15, 0.70, isoNorm));
-        cbcrOut = mix(cbcrOut, hist.gb, temporalAlpha * histEdgeGate * histChromaGate * chromaToneMask);
-    }
-
-    // 2. Crisp Grain-Preserving Optical Luminance Y + Halo-Free Structural Clarity (zero extra fetches)
-    float gx = (yNE + ySE) - (yNW + ySW);
-    float gy = (ySW + ySE) - (yNW + yNE);
-    float gradMag = length(vec2(gx, gy)) * 0.5;
-
-    float noiseThreshold = mix(0.026, 0.068, smoothstep(100.0, 1000.0, fIso));
-    float yMean = 0.25 * (yNW + yNE + ySW + ySE);
-    float rawDetail = yCenter - yMean;
-    float softDetail = rawDetail / (1.0 + abs(rawDetail) * 10.0);
-
-    float edgeGate = smoothstep(noiseThreshold, noiseThreshold + 0.050, gradMag);
-    float shadowClarityGate = smoothstep(0.07, 0.22, yCenter);
-    float isoClarityFade = 1.0 - 0.35 * smoothstep(400.0, 1600.0, fIso);
-    float yOut = clamp(yCenter + softDetail * (0.24 * edgeGate * shadowClarityGate * isoClarityFade), 0.0, 1.0);
-
-    vec3 rgb = yCbCrToRgb(yOut, cbcrOut, inputMode);
-
-    // 3. Non-Crushing Sub-Floor Chroma Neutralizer (runs AFTER all sTexture & history sampling):
-    // Restricted strictly to pitch-black sensor dark-current floor (< 0.028) so real shadows retain 100% natural color.
-    float yPost = dot(rgb, lumaW);
     float isoFactor = smoothstep(0.30, 0.75, isoNorm);
-    float subFloorNeutral = (1.0 - smoothstep(0.008, 0.028, yPost)) * isoFactor;
-    return mix(rgb, vec3(yPost), subFloorNeutral);
+    float subFloorNeutral = (1.0 - smoothstep(0.008, 0.028, yCenter)) * isoFactor;
+    return mix(center, vec3(yCenter), subFloorNeutral);
 }
 
 // C1-continuous filmic highlight shoulder roll-off above 0.78 luminance (for SDR / Log modes)
@@ -691,15 +525,9 @@ void main() {
     int hasLocalLuma = 0;
     if (uCinemaIsp == 1 && uIso > 200) {
         color = applyCinemaIspPass(
-            sTexture,
-            vTextureCoord,
-            uTexelSize,
             color,
             uIso,
             uMaxIso,
-            sChromaHistory,
-            vHistTexCoord,
-            uUseChromaHistory,
             uInputRangeMode,
             yLocalInput
         );
@@ -848,11 +676,8 @@ void main() {
     private var aPositionLoc: Int = -1
     private var aTextureCoordLoc: Int = -1
     private var uSTMatrixLoc: Int = -1
-    private var uHistMatrixLoc: Int = -1
     private var uAspectMatrixLoc: Int = -1
     private var sTextureLoc: Int = -1
-    private var sChromaHistoryLoc: Int = -1
-    private var uUseChromaHistoryLoc: Int = -1
     private var uTexelSizeLoc: Int = -1
     private var uColorModeLoc: Int = -1
     private var uInputRangeModeLoc: Int = -1
@@ -866,28 +691,6 @@ void main() {
     private var uExposureTrimLoc: Int = -1
     private var frameNoiseCounter: Int = 0
     private var currentFrameSeed: Float = 0.0f
-
-    // Half-Res RGBA16F Motion-Aligned Chroma-Only Temporal History Ping-Pong FBOs
-    private var histProgramId: Int = 0
-    private var histAPositionLoc: Int = -1
-    private var histATextureCoordLoc: Int = -1
-    private var histUSTMatrixLoc: Int = -1
-    private var histSOesTextureLoc: Int = -1
-    private var histSPrevHistoryLoc: Int = -1
-    private var histUHasPrevLoc: Int = -1
-    private var histUIsoLoc: Int = -1
-    private var histUMaxIsoLoc: Int = -1
-    private var histUInputRangeModeLoc: Int = -1
-    private var histUOesTexelSizeLoc: Int = -1
-    private var histUHistTexelSizeLoc: Int = -1
-    private val histFboIds = IntArray(2)
-    private val histTexIds = IntArray(2)
-    private var histWidth: Int = 0
-    private var histHeight: Int = 0
-    private var histWriteIdx: Int = 0
-    private var currentHistTexId: Int = 0
-    private var histValid: Boolean = false
-    @Volatile private var histResetRequested: Boolean = false
 
     // Single-Pass 10-bit GL_RGB10_A2 FBO & Pass-Through Blit Shader
     private var blitProgramId: Int = 0
@@ -960,7 +763,6 @@ void main() {
         if (configuredInputRangeMode != mode) {
             configuredInputRangeMode = mode
             effectiveInputRangeMode = mode
-            histResetRequested = true
             hasLoggedFirstFrame = false
         }
     }
@@ -1000,18 +802,16 @@ void main() {
     fun setFrontCamera(isFront: Boolean) {
         isFrontCamera = isFront
         hasLoggedFirstFrame = false
-        histResetRequested = true
     }
 
     fun setCameraOrientation(isFront: Boolean, sensorOrientation: Int) {
         this.isFrontCamera = isFront
         this.sensorOrientation = sensorOrientation
         this.hasLoggedFirstFrame = false
-        this.histResetRequested = true
     }
 
     fun resetTemporalHistory() {
-        histResetRequested = true
+        // No-op in single-tap zero-FBO mode
     }
 
     fun setFalseColor(enabled: Boolean) {
@@ -1043,9 +843,6 @@ void main() {
         private set
 
     fun setCinemaIspEnabled(enabled: Boolean) {
-        if (isCinemaIspEnabled != enabled) {
-            histResetRequested = true
-        }
         isCinemaIspEnabled = enabled
     }
 
@@ -1131,8 +928,6 @@ void main() {
 
     private val previewMatrix = FloatArray(16)
     private val encoderMatrix = FloatArray(16)
-    private val previewHistMatrix = FloatArray(16)
-    private val encoderHistMatrix = FloatArray(16)
     private val previewAspectMatrix = FloatArray(16)
     private val encoderAspectMatrix = FloatArray(16)
     private val fboAspectMatrix = FloatArray(16)
@@ -1392,9 +1187,6 @@ void main() {
      * in the fragment shader and seamlessly transitions EGL window surface colorspaces!
      */
     fun setColorMode(profile: ColorProfile) {
-        if (activeColorProfile != profile) {
-            histResetRequested = true
-        }
         activeColorProfile = profile
         val mode = when (profile) {
             ColorProfile.REC709 -> 0
@@ -1615,11 +1407,8 @@ void main() {
         aPositionLoc = GLES20.glGetAttribLocation(programId, "aPosition")
         aTextureCoordLoc = GLES20.glGetAttribLocation(programId, "aTextureCoord")
         uSTMatrixLoc = GLES20.glGetUniformLocation(programId, "uSTMatrix")
-        uHistMatrixLoc = GLES20.glGetUniformLocation(programId, "uHistMatrix")
         uAspectMatrixLoc = GLES20.glGetUniformLocation(programId, "uAspectMatrix")
         sTextureLoc = GLES20.glGetUniformLocation(programId, "sTexture")
-        sChromaHistoryLoc = GLES20.glGetUniformLocation(programId, "sChromaHistory")
-        uUseChromaHistoryLoc = GLES20.glGetUniformLocation(programId, "uUseChromaHistory")
         uColorModeLoc = GLES20.glGetUniformLocation(programId, "uColorMode")
         uInputRangeModeLoc = GLES20.glGetUniformLocation(programId, "uInputRangeMode")
         uTexelSizeLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
@@ -1631,40 +1420,6 @@ void main() {
         uMaxIsoLoc = GLES20.glGetUniformLocation(programId, "uMaxIso")
         uFrameSeedLoc = GLES20.glGetUniformLocation(programId, "uFrameSeed")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
-
-        // Compile half-res RGBA16F motion-aligned chroma history program
-        try {
-            val histVert = loadShader(GLES20.GL_VERTEX_SHADER, HIST_VERTEX_SHADER_CODE)
-            val histFrag = loadShader(GLES20.GL_FRAGMENT_SHADER, HIST_FRAGMENT_SHADER_CODE)
-            histProgramId = GLES20.glCreateProgram()
-            GLES20.glAttachShader(histProgramId, histVert)
-            GLES20.glAttachShader(histProgramId, histFrag)
-            GLES20.glLinkProgram(histProgramId)
-
-            val histLinkStatus = IntArray(1)
-            GLES20.glGetProgramiv(histProgramId, GLES20.GL_LINK_STATUS, histLinkStatus, 0)
-            if (histLinkStatus[0] != GLES20.GL_TRUE) {
-                val error = GLES20.glGetProgramInfoLog(histProgramId)
-                GLES20.glDeleteProgram(histProgramId)
-                histProgramId = 0
-                Log.w(TAG, "Failed to link chroma history program: $error")
-            } else {
-                histAPositionLoc = GLES20.glGetAttribLocation(histProgramId, "aPosition")
-                histATextureCoordLoc = GLES20.glGetAttribLocation(histProgramId, "aTextureCoord")
-                histUSTMatrixLoc = GLES20.glGetUniformLocation(histProgramId, "uSTMatrix")
-                histSOesTextureLoc = GLES20.glGetUniformLocation(histProgramId, "sOesTexture")
-                histSPrevHistoryLoc = GLES20.glGetUniformLocation(histProgramId, "sPrevHistory")
-                histUHasPrevLoc = GLES20.glGetUniformLocation(histProgramId, "uHasPrev")
-                histUIsoLoc = GLES20.glGetUniformLocation(histProgramId, "uIso")
-                histUMaxIsoLoc = GLES20.glGetUniformLocation(histProgramId, "uMaxIso")
-                histUInputRangeModeLoc = GLES20.glGetUniformLocation(histProgramId, "uInputRangeMode")
-                histUOesTexelSizeLoc = GLES20.glGetUniformLocation(histProgramId, "uOesTexelSize")
-                histUHistTexelSizeLoc = GLES20.glGetUniformLocation(histProgramId, "uHistTexelSize")
-            }
-        } catch (e: Throwable) {
-            histProgramId = 0
-            Log.w(TAG, "Chroma history shader compilation failed, continuing spatial-only", e)
-        }
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
         val blitVert = loadShader(GLES20.GL_VERTEX_SHADER, BLIT_VERTEX_SHADER_CODE)
@@ -1688,7 +1443,7 @@ void main() {
             blitSFboTextureLoc = GLES20.glGetUniformLocation(blitProgramId, "sFboTexture")
         }
 
-        checkGlError("initShaders")
+        checkGlError()
     }
 
     private fun loadShader(type: Int, shaderCode: String): Int {
@@ -1983,7 +1738,6 @@ void main() {
             val resolvedInputMode = resolveInputModeFromDataSpace(ds)
             if (effectiveInputRangeMode != resolvedInputMode) {
                 effectiveInputRangeMode = resolvedInputMode
-                histResetRequested = true
             }
             if (ds != lastLoggedDataSpace || resolvedInputMode != lastLoggedEffectiveInputMode) {
                 lastLoggedDataSpace = ds
@@ -2030,22 +1784,8 @@ void main() {
                 Log.d("PixelCineHDR", "GL frame rendered (mode=$currentColorMode, front=$isFrontCamera, sensorOri=$sensorOrientation, rot=$displayRotation, stMatrix=${texMatrix.joinToString(",") { "%.2f".format(it) }})")
             }
 
-            if (histResetRequested) {
-                histValid = false
-                histResetRequested = false
-            }
-
-            // 2c. Half-Res RGBA16F Motion-Aligned Chroma-Only Temporal History Update (once per camera frame)
-            // Auto-bypass in daylight (ISO <= 200) for zero extra GPU work
-            val activeCinemaIsp = isCinemaIspEnabled && lastKnownHardwareIso > 200
-            if (activeCinemaIsp && histProgramId != 0) {
-                updateChromaHistory(texMatrix)
-            } else {
-                histValid = false
-            }
-
             // 3. Render pipeline: Single-pass 10-bit GL_RGB10_A2 FBO when recording & shaders match,
-            // cutting fragment shading load by ~50% at 4K 60fps.
+            // cutting fragment shading load by ~50% at 4K/2.5K 60fps with zero RGBA16F ping-pong FBO overhead.
             EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_WIDTH, queryWidth, 0)
             EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
             val w = if (queryWidth[0] > 0) queryWidth[0] else previewWidth
@@ -2065,20 +1805,18 @@ void main() {
                 ensureFbo(encoderWidth, encoderHeight)
 
             if (canUseSinglePassFbo) {
-                // Pass 1: Heavy color science shader ONCE into 10-bit GL_RGB10_A2 landscape FBO
+                // Pass 1: Color science shader ONCE into 10-bit GL_RGB10_A2 landscape FBO
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
                 GLES20.glViewport(0, 0, fboWidth, fboHeight)
                 if (isGles3) {
                     GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateFboAttachments, 0)
                 }
                 val fboMatrix = computeLandscapeEncoderMatrix(texMatrix)
-                val fboHistMatrix = computeLandscapeEncoderMatrix(identityMatrix, encoderHistMatrix)
                 val fboAspect = computeAspectMatrix(
                     fboAspectMatrix, streamWidth, streamHeight, fboWidth, fboHeight, Surface.ROTATION_90, 1.0f
                 )
                 drawQuad(
                     matrix = fboMatrix,
-                    histMatrix = fboHistMatrix,
                     aspectMatrix = fboAspect,
                     falseColor = 0,
                     lutPreset = effectiveEncoderLut
@@ -2096,14 +1834,9 @@ void main() {
                 invalidateDefaultDepthStencil()
                 EGL14.eglSwapBuffers(eglDisplay, pSurf)
 
-                // Pass 2b: Blit FBO 1:1 to landscape MediaCodec Encoder Surface (zero rotation!)
+                // Pass 2b: Blit FBO 1:1 to landscape MediaCodec Encoder Surface (zero rotation & zero eglQuerySurface IPC!)
                 if (EGL14.eglMakeCurrent(eglDisplay, eSurf, eSurf, eglContext)) {
-                    EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_WIDTH, queryWidth, 0)
-                    EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
-                    val encW = if (queryWidth[0] > 0) queryWidth[0] else encoderWidth
-                    val encH = if (queryHeight[0] > 0) queryHeight[0] else encoderHeight
-
-                    GLES20.glViewport(0, 0, encW, encH)
+                    GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
                     GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     drawBlitQuad(fboTexId, identityMatrix)
@@ -2117,20 +1850,17 @@ void main() {
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
                 val pMatrix = computePreviewMatrix(texMatrix, displayRotation, isFrontCamera)
-                val pHistMatrix = computePreviewMatrix(identityMatrix, displayRotation, isFrontCamera, previewHistMatrix)
                 val pAspect = computeAspectMatrix(
                     previewAspectMatrix, streamWidth, streamHeight, w, h, displayRotation, anamorphicScale
                 )
                 drawQuad(
                     matrix = pMatrix,
-                    histMatrix = pHistMatrix,
                     aspectMatrix = pAspect,
                     falseColor = if (isFalseColorEnabled) 1 else 0,
                     lutPreset = effectivePreviewLut
                 )
-                checkGlError("drawQuad preview")
 
-                // Pause glReadPixels histogram extraction while recording to eliminate GPU pipeline stalls
+                // Zero glReadPixels stalls while recording; idle histogram throttled to <= 5Hz
                 val isRecordingNow = isRecordingActive || (eSurf != null && eSurf != EGL14.EGL_NO_SURFACE)
                 if (!isRecordingNow) {
                     extractHistogram(w, h)
@@ -2142,28 +1872,20 @@ void main() {
                 // Render to MediaCodec HEVC Encoder in native landscape (ROTATION_90) when recording
                 if (eSurf != null && eSurf != EGL14.EGL_NO_SURFACE) {
                     if (EGL14.eglMakeCurrent(eglDisplay, eSurf, eSurf, eglContext)) {
-                        EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_WIDTH, queryWidth, 0)
-                        EGL14.eglQuerySurface(eglDisplay, eSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
-                        val encW = if (queryWidth[0] > 0) queryWidth[0] else encoderWidth
-                        val encH = if (queryHeight[0] > 0) queryHeight[0] else encoderHeight
-
-                        GLES20.glViewport(0, 0, encW, encH)
+                        GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
                         GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
                         val eMatrix = computeLandscapeEncoderMatrix(texMatrix)
-                        val eHistMatrix = computeLandscapeEncoderMatrix(identityMatrix, encoderHistMatrix)
                         val eAspect = computeAspectMatrix(
-                            encoderAspectMatrix, streamWidth, streamHeight, encW, encH, Surface.ROTATION_90, 1.0f
+                            encoderAspectMatrix, streamWidth, streamHeight, encoderWidth, encoderHeight, Surface.ROTATION_90, 1.0f
                         )
                         drawQuad(
                             matrix = eMatrix,
-                            histMatrix = eHistMatrix,
                             aspectMatrix = eAspect,
                             falseColor = 0,
                             lutPreset = effectiveEncoderLut
                         )
-                        checkGlError("drawQuad encoder")
 
                         invalidateDefaultDepthStencil()
                         submitEncoderFrame(eSurf)
@@ -2181,8 +1903,11 @@ void main() {
     }
 
     private fun extractHistogram(w: Int, h: Int) {
+        if (isRecordingActive || (encoderEglSurface != null && encoderEglSurface != EGL14.EGL_NO_SURFACE)) {
+            return
+        }
         val nowMs = SystemClock.uptimeMillis()
-        if (nowMs - lastHistogramSampleTimeMs < 100L || onHistogramExtracted == null || w < 16 || h < 16) {
+        if (nowMs - lastHistogramSampleTimeMs < 200L || onHistogramExtracted == null || w < 16 || h < 16) {
             return
         }
         lastHistogramSampleTimeMs = nowMs
@@ -2232,88 +1957,8 @@ void main() {
         }
     }
 
-    private fun updateChromaHistory(stMatrix: FloatArray) {
-        val targetW = maxOf(1, streamWidth / 2)
-        val targetH = maxOf(1, streamHeight / 2)
-        if (!ensureHistoryFbos(targetW, targetH)) {
-            histValid = false
-            return
-        }
-
-        val writeIdx = histWriteIdx
-        val readIdx = 1 - writeIdx
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, histFboIds[writeIdx])
-        GLES20.glViewport(0, 0, histWidth, histHeight)
-        if (isGles3) {
-            GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateFboAttachments, 0)
-        }
-
-        GLES20.glUseProgram(histProgramId)
-        GLES20.glUniformMatrix4fv(histUSTMatrixLoc, 1, false, stMatrix, 0)
-        if (histUHasPrevLoc != -1) {
-            GLES20.glUniform1i(histUHasPrevLoc, if (histValid) 1 else 0)
-        }
-        if (histUIsoLoc != -1) {
-            GLES20.glUniform1i(histUIsoLoc, lastKnownHardwareIso)
-        }
-        if (histUMaxIsoLoc != -1) {
-            GLES20.glUniform1i(histUMaxIsoLoc, sensorMaxIso)
-        }
-        if (histUInputRangeModeLoc != -1) {
-            GLES20.glUniform1i(histUInputRangeModeLoc, effectiveInputRangeMode)
-        }
-        if (histUOesTexelSizeLoc != -1) {
-            GLES20.glUniform2f(
-                histUOesTexelSizeLoc,
-                1.0f / maxOf(1, streamWidth).toFloat(),
-                1.0f / maxOf(1, streamHeight).toFloat()
-            )
-        }
-        if (histUHistTexelSizeLoc != -1) {
-            GLES20.glUniform2f(
-                histUHistTexelSizeLoc,
-                1.0f / maxOf(1, histWidth).toFloat(),
-                1.0f / maxOf(1, histHeight).toFloat()
-            )
-        }
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        if (histSOesTextureLoc != -1) {
-            GLES20.glUniform1i(histSOesTextureLoc, 0)
-        }
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (histValid) histTexIds[readIdx] else 0)
-        if (histSPrevHistoryLoc != -1) {
-            GLES20.glUniform1i(histSPrevHistoryLoc, 1)
-        }
-
-        GLES20.glEnableVertexAttribArray(histAPositionLoc)
-        GLES20.glVertexAttribPointer(histAPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-
-        GLES20.glEnableVertexAttribArray(histATextureCoordLoc)
-        GLES20.glVertexAttribPointer(histATextureCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
-
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-        GLES20.glDisableVertexAttribArray(histAPositionLoc)
-        GLES20.glDisableVertexAttribArray(histATextureCoordLoc)
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-
-        currentHistTexId = histTexIds[writeIdx]
-        histValid = true
-        histWriteIdx = readIdx
-    }
-
     private fun drawQuad(
         matrix: FloatArray,
-        histMatrix: FloatArray,
         aspectMatrix: FloatArray,
         falseColor: Int = 0,
         lutPreset: Int = 0
@@ -2321,9 +1966,6 @@ void main() {
         GLES20.glUseProgram(programId)
 
         GLES20.glUniformMatrix4fv(uSTMatrixLoc, 1, false, matrix, 0)
-        if (uHistMatrixLoc != -1) {
-            GLES20.glUniformMatrix4fv(uHistMatrixLoc, 1, false, histMatrix, 0)
-        }
         GLES20.glUniformMatrix4fv(uAspectMatrixLoc, 1, false, aspectMatrix, 0)
         GLES20.glUniform1i(uColorModeLoc, currentColorMode)
         if (uInputRangeModeLoc != -1) {
@@ -2338,7 +1980,6 @@ void main() {
         if (uDebandLoc != -1) {
             GLES20.glUniform1i(uDebandLoc, if (isDebandEnabled) 1 else 0)
         }
-        val activeCinemaDenoise = isCinemaIspEnabled && lastKnownHardwareIso > 200
         if (uCinemaIspLoc != -1) {
             GLES20.glUniform1i(uCinemaIspLoc, if (isCinemaIspEnabled) 1 else 0)
         }
@@ -2360,21 +2001,10 @@ void main() {
             GLES20.glUniform1f(uExposureTrimLoc, exposureTrim)
         }
 
-        val useHist = activeCinemaDenoise && histValid && currentHistTexId != 0
-        if (uUseChromaHistoryLoc != -1) {
-            GLES20.glUniform1i(uUseChromaHistoryLoc, if (useHist) 1 else 0)
-        }
-
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         if (sTextureLoc != -1) {
             GLES20.glUniform1i(sTextureLoc, 0)
-        }
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useHist) currentHistTexId else 0)
-        if (sChromaHistoryLoc != -1) {
-            GLES20.glUniform1i(sChromaHistoryLoc, 1)
         }
 
         GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -2387,8 +2017,6 @@ void main() {
 
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTextureCoordLoc)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
 
@@ -2523,92 +2151,10 @@ void main() {
         fboHeight = 0
     }
 
-    private fun ensureHistoryFbos(width: Int, height: Int): Boolean {
-        if (!isGles3 || width <= 0 || height <= 0) return false
-        if (histFboIds[0] != 0 && histFboIds[1] != 0 && histWidth == width && histHeight == height) {
-            return true
-        }
-        destroyHistoryFbos()
-
-        GLES20.glGenTextures(2, histTexIds, 0)
-        GLES20.glGenFramebuffers(2, histFboIds, 0)
-
-        for (i in 0 until 2) {
-            val tex = histTexIds[i]
-            val fbo = histFboIds[i]
-            if (tex == 0 || fbo == 0) {
-                destroyHistoryFbos()
-                return false
-            }
-
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES30.glTexImage2D(
-                GLES20.GL_TEXTURE_2D,
-                0,
-                GLES30.GL_RGBA16F,
-                width,
-                height,
-                0,
-                GLES20.GL_RGBA,
-                GLES30.GL_HALF_FLOAT,
-                null
-            )
-
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-            GLES20.glFramebufferTexture2D(
-                GLES20.GL_FRAMEBUFFER,
-                GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D,
-                tex,
-                0
-            )
-            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
-            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                Log.w(TAG, "GL_RGBA16F chroma history FBO[$i] incomplete: status=0x${Integer.toHexString(status)}")
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-                destroyHistoryFbos()
-                return false
-            }
-        }
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        histWidth = width
-        histHeight = height
-        histWriteIdx = 0
-        currentHistTexId = 0
-        histValid = false
-        Log.i(TAG, "Created Half-Res GL_RGBA16F Ping-Pong Chroma History FBOs (${width}x${height})")
-        return true
-    }
-
-    private fun destroyHistoryFbos() {
-        if (histFboIds[0] != 0 || histFboIds[1] != 0) {
-            GLES20.glDeleteFramebuffers(2, histFboIds, 0)
-            histFboIds[0] = 0
-            histFboIds[1] = 0
-        }
-        if (histTexIds[0] != 0 || histTexIds[1] != 0) {
-            GLES20.glDeleteTextures(2, histTexIds, 0)
-            histTexIds[0] = 0
-            histTexIds[1] = 0
-        }
-        histWidth = 0
-        histHeight = 0
-        histWriteIdx = 0
-        currentHistTexId = 0
-        histValid = false
-    }
-
-    private fun checkGlError(op: String) {
+    private fun checkGlError() {
         val error = GLES20.glGetError()
         if (error != GLES20.GL_NO_ERROR) {
-            Log.e(TAG, "$op: glError 0x${Integer.toHexString(error)}")
+            Log.e(TAG, "initShaders: glError 0x${Integer.toHexString(error)}")
         }
     }
 
@@ -2654,7 +2200,6 @@ void main() {
 
     fun release() {
         hasLoggedFirstFrame = false
-        histResetRequested = true
         val handler = glHandler
         if (handler != null) {
             handler.post {
@@ -2665,7 +2210,6 @@ void main() {
                 destroyPreviewSurface()
                 destroyEncoderSurface()
                 destroyFbo()
-                destroyHistoryFbos()
 
                 if (dummyPbufferSurface != EGL14.EGL_NO_SURFACE) {
                     try {
@@ -2677,11 +2221,6 @@ void main() {
                 if (programId != 0) {
                     GLES20.glDeleteProgram(programId)
                     programId = 0
-                }
-
-                if (histProgramId != 0) {
-                    GLES20.glDeleteProgram(histProgramId)
-                    histProgramId = 0
                 }
 
                 if (blitProgramId != 0) {

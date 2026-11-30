@@ -29,12 +29,17 @@ class SystemTelemetryMonitor(
     private var thermalExecutor: ExecutorService? = null
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
+    private var lastReportedBattery: Int = -1
+    private var lastReportedStorageInt: Int = -1
+    private var lastReportedThermal: ThermalStatus? = null
+    private var lastReportedMic: Boolean? = null
+
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
         val thermal = mapThermalStatus(status)
         val battery = getBatteryPercentage()
         val storageGb = getAvailableStorageGb()
         val micConnected = isExternalMicAttached()
-        onUpdate(battery, storageGb, thermal, micConnected)
+        emitIfChanged(battery, storageGb, thermal, micConnected)
     }
 
     fun start() {
@@ -79,6 +84,27 @@ class SystemTelemetryMonitor(
         val thermal = getThermalStatus()
         val micConnected = isExternalMicAttached()
 
+        emitIfChanged(battery, storageGb, thermal, micConnected)
+    }
+
+    private fun emitIfChanged(
+        battery: Int,
+        storageGb: Float,
+        thermal: ThermalStatus,
+        micConnected: Boolean
+    ) {
+        val storageInt = storageGb.toInt()
+        if (battery == lastReportedBattery &&
+            storageInt == lastReportedStorageInt &&
+            thermal == lastReportedThermal &&
+            micConnected == lastReportedMic
+        ) {
+            return
+        }
+        lastReportedBattery = battery
+        lastReportedStorageInt = storageInt
+        lastReportedThermal = thermal
+        lastReportedMic = micConnected
         onUpdate(battery, storageGb, thermal, micConnected)
     }
 

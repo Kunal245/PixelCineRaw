@@ -2,15 +2,9 @@ package com.kunal.pixelcineraw.ui
 
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -90,24 +84,12 @@ fun CinemaShutterButton(
         label = "shutterMorph"
     )
 
-    val infiniteTransition = rememberInfiniteTransition(label = "RecCorePulse")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = 1.035f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "RecCoreScale"
-    )
-
     Box(
         modifier = modifier
             .size(outerSize)
             .graphicsLayer {
-                val s = pressScale * (if (isRecording) pulseScale else 1.0f)
-                scaleX = s
-                scaleY = s
+                scaleX = pressScale
+                scaleY = pressScale
             }
             .drawBehind {
                 // 1. Anodized Metallic Bezel Outer Ring

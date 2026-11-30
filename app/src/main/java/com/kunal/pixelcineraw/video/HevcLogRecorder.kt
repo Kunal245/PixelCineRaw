@@ -28,8 +28,12 @@ import java.util.*
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Max-Out 10-Bit HEVC Cinema Video Recorder for Google Pixel 9a (Tensor G4).
@@ -90,10 +94,12 @@ class HevcLogRecorder(
         class AddVideoTrack(val format: MediaFormat) : MuxerCommand()
         class AddAudioTrack(val format: MediaFormat) : MuxerCommand()
         class WriteSample(
-            val isAudio: Boolean,
-            val data: ByteBuffer,
-            val info: MediaCodec.BufferInfo,
-            val isPooled: Boolean
+            var isAudio: Boolean = false,
+            var data: ByteBuffer? = null,
+            val info: MediaCodec.BufferInfo = MediaCodec.BufferInfo(),
+            var isPooled: Boolean = false,
+            var codec: MediaCodec? = null,
+            var bufferIndex: Int = -1
         ) : MuxerCommand()
         class FlushAndStop(val latch: CountDownLatch) : MuxerCommand()
     }
@@ -109,28 +115,30 @@ class HevcLogRecorder(
     private var mediaMuxer: MediaMuxer? = null
     private var inputSurface: Surface? = null
 
-    // Dedicated decoupled threads: video encoder, audio encoder, and single-writer MediaMuxer
+    // Dedicated decoupled threads: video encoder, audio encoder, and single-writer MediaMuxer ExecutorService
     private var encoderThread: HandlerThread? = null
     private var encoderHandler: Handler? = null
     private var audioEncoderThread: HandlerThread? = null
     private var audioEncoderHandler: Handler? = null
-    private var muxerThread: HandlerThread? = null
-    private var muxerHandler: Handler? = null
+    private var muxerExecutor: ExecutorService? = null
 
-    // Pre-allocated zero-GC ring pools (video direct ByteBuffers, audio direct ByteBuffers, PCM chunks)
+    // Pre-allocated zero-GC ring pools (video/audio direct ByteBuffers, WriteSample wrappers, PCM chunks)
     private val videoBufferPool = ArrayBlockingQueue<ByteBuffer>(VIDEO_POOL_CAPACITY)
     private val audioBufferPool = ArrayBlockingQueue<ByteBuffer>(AUDIO_POOL_CAPACITY)
+    private val writeSamplePool = ArrayBlockingQueue<MuxerCommand.WriteSample>(64)
     private val pcmChunkPool = ArrayBlockingQueue<PcmChunk>(PCM_POOL_CAPACITY)
     @Volatile private var poolsAllocated = false
 
     // Single-writer lock-free MediaMuxer queue (zero contention between Video, Audio, and AudioRecord)
     private val muxerQueue = ConcurrentLinkedQueue<MuxerCommand>()
     private val muxerDrainScheduled = AtomicBoolean(false)
+    private val inFlightVideoCodecBuffers = AtomicInteger(0)
+    private val inFlightAudioCodecBuffers = AtomicInteger(0)
 
-    // Owned exclusively by muxerThread once started
+    // Owned exclusively by muxerExecutor once started (volatile for zero-copy readiness check)
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
-    private var isMuxerStarted = false
+    @Volatile private var isMuxerStarted = false
     private val pendingVideoSamples = mutableListOf<MuxerCommand.WriteSample>()
     private val pendingAudioSamples = mutableListOf<MuxerCommand.WriteSample>()
 
@@ -198,18 +206,31 @@ class HevcLogRecorder(
                 audioEncoderHandler = Handler(looper)
             }
         }
-        if (muxerThread == null) {
-            muxerThread = HandlerThread("PixelCineMuxerWriter", Process.THREAD_PRIORITY_DISPLAY).apply {
-                start()
-                muxerHandler = Handler(looper)
+        if (muxerExecutor == null) {
+            val exec = Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "PixelCineMuxerWriter").apply {
+                    isDaemon = false
+                }
             }
+            exec.execute {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to set muxer thread priority", e)
+                }
+            }
+            muxerExecutor = exec
         }
     }
 
     private fun enqueueMuxerCommand(cmd: MuxerCommand) {
         muxerQueue.offer(cmd)
         if (muxerDrainScheduled.compareAndSet(false, true)) {
-            muxerHandler?.post { drainMuxerQueue() }
+            try {
+                muxerExecutor?.execute { drainMuxerQueue() }
+            } catch (_: RejectedExecutionException) {
+                muxerDrainScheduled.set(false)
+            }
         }
     }
 
@@ -234,6 +255,9 @@ class HevcLogRecorder(
         while (audioBufferPool.remainingCapacity() > 0) {
             audioBufferPool.offer(ByteBuffer.allocateDirect(AUDIO_BUFFER_SIZE))
         }
+        while (writeSamplePool.remainingCapacity() > 0) {
+            writeSamplePool.offer(MuxerCommand.WriteSample())
+        }
         while (pcmChunkPool.remainingCapacity() > 0) {
             pcmChunkPool.offer(PcmChunk())
         }
@@ -241,14 +265,37 @@ class HevcLogRecorder(
         Log.i(TAG, "Pre-allocated zero-GC muxer pools: video=${VIDEO_POOL_CAPACITY}x${VIDEO_BUFFER_SIZE / 1024}KB, audio=${AUDIO_POOL_CAPACITY}x${AUDIO_BUFFER_SIZE / 1024}KB, pcm=${PCM_POOL_CAPACITY}x${PCM_BUFFER_SIZE / 1024}KB")
     }
 
+    private fun acquireWriteSample(): MuxerCommand.WriteSample {
+        return writeSamplePool.poll() ?: MuxerCommand.WriteSample()
+    }
+
     private fun recycleSampleBuffer(sample: MuxerCommand.WriteSample) {
-        if (!sample.isPooled) return
-        sample.data.clear()
-        if (sample.isAudio) {
-            audioBufferPool.offer(sample.data)
-        } else {
-            videoBufferPool.offer(sample.data)
+        val c = sample.codec
+        val idx = sample.bufferIndex
+        if (c != null && idx >= 0) {
+            try {
+                c.releaseOutputBuffer(idx, false)
+            } catch (_: Exception) {}
+            if (sample.isAudio) {
+                inFlightAudioCodecBuffers.decrementAndGet()
+            } else {
+                inFlightVideoCodecBuffers.decrementAndGet()
+            }
         }
+        val buf = sample.data
+        if (sample.isPooled && buf != null) {
+            buf.clear()
+            if (sample.isAudio) {
+                audioBufferPool.offer(buf)
+            } else {
+                videoBufferPool.offer(buf)
+            }
+        }
+        sample.data = null
+        sample.codec = null
+        sample.bufferIndex = -1
+        sample.isPooled = false
+        writeSamplePool.offer(sample)
     }
 
     private fun recyclePcmChunk(chunk: PcmChunk) {
@@ -279,7 +326,8 @@ class HevcLogRecorder(
             }
             is MuxerCommand.WriteSample -> {
                 val muxer = mediaMuxer
-                if (muxer == null) {
+                val buf = cmd.data
+                if (muxer == null || buf == null) {
                     recycleSampleBuffer(cmd)
                     return
                 }
@@ -287,7 +335,7 @@ class HevcLogRecorder(
                     val trackIdx = if (cmd.isAudio) audioTrackIndex else videoTrackIndex
                     try {
                         if (trackIdx >= 0) {
-                            muxer.writeSampleData(trackIdx, cmd.data, cmd.info)
+                            muxer.writeSampleData(trackIdx, buf, cmd.info)
                             totalBytesWritten += cmd.info.size
                         }
                     } catch (e: Exception) {
@@ -353,6 +401,8 @@ class HevcLogRecorder(
             if (cmd is MuxerCommand.WriteSample) recycleSampleBuffer(cmd)
         }
         muxerDrainScheduled.set(false)
+        inFlightVideoCodecBuffers.set(0)
+        inFlightAudioCodecBuffers.set(0)
         videoTrackIndex = -1
         audioTrackIndex = -1
         isMuxerStarted = false
@@ -396,23 +446,22 @@ class HevcLogRecorder(
         val isAllIntra = intraFrameMode == IntraFrameMode.ALL_INTRA
         val is10BitCinema = isHdr || codec.is10Bit || colorProfile == ColorProfile.FLAT_LOG
         val is25KOr4K = width >= 2560 || height >= 1440
-        // 150 Mbps VBR headroom for 2.5K / 4K 60fps 10-bit (100 Mbps at 1080p 60fps 10-bit)
-        val recommendedHighMotionBps = if (is25KOr4K) 150_000_000 else 100_000_000
+        // 100 Mbps VBR default for 2.5K / 4K 60fps 10-bit (80 Mbps at 1080p) for sustained thermal stability
+        val recommendedHighMotionBps = if (is25KOr4K) 100_000_000 else 80_000_000
         val defaultBitrate = if (is10BitCinema && fps >= 50) {
             recommendedHighMotionBps
         } else if (is25KOr4K) {
-            150_000_000
-        } else {
             100_000_000
+        } else {
+            80_000_000
         }
 
         val targetBitrate = if (bitrateMbps > 0) {
             val rawBps = bitrateMbps * 1_000_000
-            val bps = if (is10BitCinema && fps >= 50) maxOf(rawBps, recommendedHighMotionBps) else rawBps
             if (isAllIntra) {
-                bps.coerceIn(80_000_000, 280_000_000)
+                rawBps.coerceIn(80_000_000, 280_000_000)
             } else {
-                bps.coerceIn(40_000_000, 240_000_000)
+                rawBps.coerceIn(40_000_000, 240_000_000)
             }
         } else {
             defaultBitrate
@@ -440,7 +489,7 @@ class HevcLogRecorder(
         val bitrateAttempts = if (isAllIntra) {
             listOf(targetBitrate, 180_000_000, 150_000_000, 120_000_000)
         } else {
-            listOf(targetBitrate, defaultBitrate, 150_000_000, 120_000_000, 100_000_000)
+            listOf(targetBitrate, defaultBitrate, 100_000_000, 80_000_000)
         }.distinct()
 
         // Prefer BITRATE_MODE_VBR for macroblock-free grain & foliage headroom, falling back cleanly to default/CBR
@@ -524,6 +573,7 @@ class HevcLogRecorder(
             }
 
             override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                var releaseImmediately = true
                 try {
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                         info.size = 0
@@ -549,17 +599,34 @@ class HevcLogRecorder(
                         encodedData.position(info.offset)
                         encodedData.limit(info.offset + info.size)
 
-                        // Copy into pre-allocated direct ByteBuffer from ring pool and immediately release hardware output buffer
-                        val pooled = if (info.size <= VIDEO_BUFFER_SIZE) videoBufferPool.poll() else null
-                        val isPooled = pooled != null
-                        val clone = pooled ?: ByteBuffer.allocateDirect(info.size)
-                        clone.clear()
-                        clone.put(encodedData)
-                        clone.flip()
-                        val infoClone = MediaCodec.BufferInfo().apply {
-                            set(0, info.size, info.presentationTimeUs, info.flags)
+                        val sample = acquireWriteSample()
+                        if (isMuxerStarted && inFlightVideoCodecBuffers.get() < 3) {
+                            // Zero-copy path: pass MediaCodec's ByteBuffer directly to MediaMuxer on muxerExecutor
+                            inFlightVideoCodecBuffers.incrementAndGet()
+                            sample.isAudio = false
+                            sample.data = encodedData
+                            sample.info.set(info.offset, info.size, info.presentationTimeUs, info.flags)
+                            sample.isPooled = false
+                            sample.codec = codec
+                            sample.bufferIndex = index
+                            releaseImmediately = false
+                            enqueueMuxerCommand(sample)
+                        } else {
+                            // Pre-start or UFS backpressure fallback: copy to pre-allocated ring buffer and release codec immediately
+                            val pooled = if (info.size <= VIDEO_BUFFER_SIZE) videoBufferPool.poll() else null
+                            val isPooled = pooled != null
+                            val clone = pooled ?: ByteBuffer.allocateDirect(info.size)
+                            clone.clear()
+                            clone.put(encodedData)
+                            clone.flip()
+                            sample.isAudio = false
+                            sample.data = clone
+                            sample.info.set(0, info.size, info.presentationTimeUs, info.flags)
+                            sample.isPooled = isPooled
+                            sample.codec = null
+                            sample.bufferIndex = -1
+                            enqueueMuxerCommand(sample)
                         }
-                        enqueueMuxerCommand(MuxerCommand.WriteSample(isAudio = false, clone, infoClone, isPooled))
 
                         if (videoFrameCount++ % 60 == 0L) {
                             Log.d(TAG, "Muxer video frame #$videoFrameCount: PTS=${monotonicPts / 1000}ms, delta=${deltaUs / 1000f}ms (target=${1000f / targetFps}ms)")
@@ -580,9 +647,11 @@ class HevcLogRecorder(
                 } catch (e: Exception) {
                     Log.w(TAG, "Error handling video output buffer", e)
                 } finally {
-                    try {
-                        codec.releaseOutputBuffer(index, false)
-                    } catch (_: Exception) {}
+                    if (releaseImmediately) {
+                        try {
+                            codec.releaseOutputBuffer(index, false)
+                        } catch (_: Exception) {}
+                    }
                 }
             }
 
@@ -645,6 +714,7 @@ class HevcLogRecorder(
             }
 
             override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                var releaseImmediately = true
                 try {
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                         info.size = 0
@@ -661,16 +731,33 @@ class HevcLogRecorder(
                         encodedData.position(info.offset)
                         encodedData.limit(info.offset + info.size)
 
-                        val pooled = if (info.size <= AUDIO_BUFFER_SIZE) audioBufferPool.poll() else null
-                        val isPooled = pooled != null
-                        val clone = pooled ?: ByteBuffer.allocateDirect(info.size)
-                        clone.clear()
-                        clone.put(encodedData)
-                        clone.flip()
-                        val infoClone = MediaCodec.BufferInfo().apply {
-                            set(0, info.size, info.presentationTimeUs, info.flags)
+                        val sample = acquireWriteSample()
+                        if (isMuxerStarted && inFlightAudioCodecBuffers.get() < 4) {
+                            // Zero-copy path: pass AAC output buffer directly to MediaMuxer on muxerExecutor
+                            inFlightAudioCodecBuffers.incrementAndGet()
+                            sample.isAudio = true
+                            sample.data = encodedData
+                            sample.info.set(info.offset, info.size, info.presentationTimeUs, info.flags)
+                            sample.isPooled = false
+                            sample.codec = codec
+                            sample.bufferIndex = index
+                            releaseImmediately = false
+                            enqueueMuxerCommand(sample)
+                        } else {
+                            val pooled = if (info.size <= AUDIO_BUFFER_SIZE) audioBufferPool.poll() else null
+                            val isPooled = pooled != null
+                            val clone = pooled ?: ByteBuffer.allocateDirect(info.size)
+                            clone.clear()
+                            clone.put(encodedData)
+                            clone.flip()
+                            sample.isAudio = true
+                            sample.data = clone
+                            sample.info.set(0, info.size, info.presentationTimeUs, info.flags)
+                            sample.isPooled = isPooled
+                            sample.codec = null
+                            sample.bufferIndex = -1
+                            enqueueMuxerCommand(sample)
                         }
-                        enqueueMuxerCommand(MuxerCommand.WriteSample(isAudio = true, clone, infoClone, isPooled))
                     }
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                         audioEosLatch?.countDown()
@@ -678,9 +765,11 @@ class HevcLogRecorder(
                 } catch (e: Exception) {
                     Log.w(TAG, "Error handling audio output buffer", e)
                 } finally {
-                    try {
-                        codec.releaseOutputBuffer(index, false)
-                    } catch (_: Exception) {}
+                    if (releaseImmediately) {
+                        try {
+                            codec.releaseOutputBuffer(index, false)
+                        } catch (_: Exception) {}
+                    }
                 }
             }
 
@@ -943,7 +1032,7 @@ class HevcLogRecorder(
         out.write(header, 0, 44)
     }
 
-    // Invoked exclusively on muxerThread
+    // Invoked exclusively on muxerExecutor
     private fun checkAndStartMuxer(muxer: MediaMuxer) {
         if (videoTrackIndex >= 0 && audioTrackIndex >= 0 && !isMuxerStarted) {
             muxer.start()
@@ -953,8 +1042,11 @@ class HevcLogRecorder(
             // Flush buffered video frames (including keyframe) and immediately recycle pooled buffers
             for (sample in pendingVideoSamples) {
                 try {
-                    muxer.writeSampleData(videoTrackIndex, sample.data, sample.info)
-                    totalBytesWritten += sample.info.size
+                    val buf = sample.data
+                    if (buf != null) {
+                        muxer.writeSampleData(videoTrackIndex, buf, sample.info)
+                        totalBytesWritten += sample.info.size
+                    }
                 } finally {
                     recycleSampleBuffer(sample)
                 }
@@ -964,8 +1056,11 @@ class HevcLogRecorder(
             // Flush buffered audio packets and immediately recycle pooled buffers
             for (sample in pendingAudioSamples) {
                 try {
-                    muxer.writeSampleData(audioTrackIndex, sample.data, sample.info)
-                    totalBytesWritten += sample.info.size
+                    val buf = sample.data
+                    if (buf != null) {
+                        muxer.writeSampleData(audioTrackIndex, buf, sample.info)
+                        totalBytesWritten += sample.info.size
+                    }
                 } finally {
                     recycleSampleBuffer(sample)
                 }
@@ -1012,12 +1107,19 @@ class HevcLogRecorder(
             audioEosLatch?.countDown()
         }
 
-        // Wait for EOS callbacks so trailing frames flush cleanly and no MediaCodec buffer is unmapped mid-copy
+        // Wait for EOS callbacks so trailing frames flush cleanly and zero-copy codec buffers finish arriving
         try {
             videoEosLatch?.await(1000, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {}
         try {
             audioEosLatch?.await(500, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {}
+
+        // Drain all queued samples (releasing all in-flight zero-copy MediaCodec buffers first!) and finalize MediaMuxer
+        val stopLatch = CountDownLatch(1)
+        enqueueMuxerCommand(MuxerCommand.FlushAndStop(stopLatch))
+        try {
+            stopLatch.await(3000, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {}
 
         // Serialize stop/release onto the exact HandlerThreads that own the async MediaCodec callbacks
@@ -1075,13 +1177,6 @@ class HevcLogRecorder(
                 audioEncoder = null
             }
         }
-
-        // Drain all queued samples and stop/release MediaMuxer on the dedicated single-writer thread
-        val stopLatch = CountDownLatch(1)
-        enqueueMuxerCommand(MuxerCommand.FlushAndStop(stopLatch))
-        try {
-            stopLatch.await(2000, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {}
 
         fileDescriptor?.close()
         fileDescriptor = null
@@ -1171,11 +1266,11 @@ class HevcLogRecorder(
         audioEncoderThread?.quitSafely()
         audioEncoderThread = null
         audioEncoderHandler = null
-        muxerThread?.quitSafely()
-        muxerThread = null
-        muxerHandler = null
+        muxerExecutor?.shutdown()
+        muxerExecutor = null
         videoBufferPool.clear()
         audioBufferPool.clear()
+        writeSamplePool.clear()
         pcmChunkPool.clear()
         poolsAllocated = false
     }

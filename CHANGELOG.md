@@ -4,6 +4,21 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.7.0] — 2026-12-01
+
+### Full Long-Session Recording Optimization (`HlgGlRenderer.kt`, `HevcLogRecorder.kt`, `Camera2Controller.kt`, Compose UI)
+- **Zero GL Readback Stalls & Single-Tap `ISP: CINEMA` (`HlgGlRenderer.kt`):**
+  - Guarded `extractHistogram()` against active recording (`isRecordingActive || encoderEglSurface != null`) so zero `glReadPixels` / PBO readbacks occur while filming, throttled idle preview readback to `<= 5 Hz` (`200ms`), and removed per-frame `eglQuerySurface` IPC calls and per-frame `checkGlError` stalls in `renderFrame()`.
+  - Removed the `RGBA16F` ping-pong temporal FBO pass and 4 diagonal texture fetches in `applyCinemaIspPass`, unifying `STOCK`, `CLEAN`, and `CINEMA` on a **Single-Tap (`0` extra texture fetches)** shader while preserving `v2.6.3` color science, skin-tone protection (`applyCinemaColorScience`), adaptive shadow-highlight latitude (`applyAdaptiveShadowHighlightLatitude`), `0.000` PQ black floor, `800 -> 1000 nit` highlight soft-knee, and `subFloorNeutral < 0.028`.
+- **Zero-Copy `MediaMuxer` + Dedicated Background Writer (`HevcLogRecorder.kt`, `CinemaState.kt`, `TopStatusBar.kt`):**
+  - Replaced `HandlerThread` with a dedicated single-thread `ExecutorService` (`Process.THREAD_PRIORITY_MORE_FAVORABLE`) and implemented a **zero-copy `MediaCodec` `outputBuffer` -> `MediaMuxer.writeSampleData`** path using pooled `WriteSample` objects (`writeSamplePool`), with automatic ring-buffer fallback under UFS flash backpressure so `MediaCodec.onOutputBufferAvailable` never stalls.
+  - Set `2.5K / 4K 60fps` default Auto bitrate to **`100 Mbps`** (`80 Mbps` at `1080p`), updated `FormatColorQuickSheet` bitrate presets to `50M / 80M / 100M / 150M`, and honored manual `50–280 Mbps` selections without overriding upward.
+- **Eliminated Compose Recomposition Storms (`Camera2Controller.kt`, `SystemTelemetryMonitor.kt`, `MainActivity.kt`, `CinemaScreen.kt`, `TopStatusBar.kt`, `BottomControlBar.kt`, `MonitoringOverlays.kt`, `Viewfinder.kt`):**
+  - Isolated `recordingTimerSeconds` (`1 Hz`), `audioLevels` (`<= 8 Hz`, quantized `1 dB`), and `histogramData` (paused while recording) into dedicated `StateFlow`s collected only by leaf composables (`RecordingTimecodeText`, `CompactStereoVuMeter`, `MovableHistogramHUD`, `LumaWaveformHUD`).
+  - Removed `120 Hz` `rememberInfiniteTransition` loops from `CinemaShutterButton` (`RecCorePulse`) and `DynamicIslandTelemetryCapsule` (`CapsuleTallyPulse`), scoped `MainActivity` state observation via `distinctUntilChanged()`, and deduplicated `SystemTelemetryMonitor` / AE / AF readout emissions so `RenderThread` stays quiescent during long recordings.
+
+---
+
 ## [v2.6.3] — 2026-12-01
 
 ### Sustained `60fps` Thermal Fix: Fast `5-Tap` Zero-`exp()` Diagonal Chroma Filter (`HlgGlRenderer.kt`)

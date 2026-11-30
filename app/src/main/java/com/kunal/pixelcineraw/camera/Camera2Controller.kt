@@ -103,6 +103,16 @@ class Camera2Controller(
     private val _state = MutableStateFlow(settingsRepo.loadSettings(CinemaState()))
     val state: StateFlow<CinemaState> = _state.asStateFlow()
 
+    // Isolated high-frequency telemetry flows so timer/VU/histogram updates NEVER recompose the full CinemaScreen tree
+    private val _recordingTimerSeconds = MutableStateFlow(0L)
+    val recordingTimerSeconds: StateFlow<Long> = _recordingTimerSeconds.asStateFlow()
+
+    private val _audioLevels = MutableStateFlow(-60f to -60f)
+    val audioLevels: StateFlow<Pair<Float, Float>> = _audioLevels.asStateFlow()
+
+    private val _histogramData = MutableStateFlow(HistogramData())
+    val histogramData: StateFlow<HistogramData> = _histogramData.asStateFlow()
+
     // Sensor pointers
     private var mainCameraSpec: CameraSensorSpec? = null
     private var frontCameraSpec: CameraSensorSpec? = null
@@ -112,9 +122,11 @@ class Camera2Controller(
     private val gyroflowLogger by lazy { com.kunal.pixelcineraw.imu.GyroflowLogger(context) }
     private var rackFocusJob: kotlinx.coroutines.Job? = null
 
-    // FPS Metering
+    // FPS Metering (stored without mutating UI CinemaState every second)
     private var frameCount = 0
     private var lastFpsTimestamp = System.nanoTime()
+    @Volatile var currentMeasuredFps = 24.0f
+        private set
 
     // Lock-free VSYNC Zoom Sync State
     private val pendingZoomRatio = AtomicReference<Float>(_state.value.zoomRatio)
@@ -794,6 +806,7 @@ class Camera2Controller(
 
     fun startRecordingSession(surface: Surface, fileName: String, onStarted: () -> Unit = {}) {
         videoRecordingSurface = surface
+        _recordingTimerSeconds.value = 0L
         _state.update {
             it.copy(
                 isRecording = true,
@@ -843,6 +856,7 @@ class Camera2Controller(
         hlgGlRenderer?.setRecordingActive(false)
         hlgGlRenderer?.setEncoderSurface(null, 0, 0)
         videoRecordingSurface = null
+        _recordingTimerSeconds.value = 0L
         _state.update { it.copy(isRecording = false) }
         onStopped()
     }
@@ -1301,45 +1315,53 @@ class Camera2Controller(
                 }
             }
 
-            // Measure actual FPS
+            // Measure actual FPS without forcing UI recomposition every second
             frameCount++
             val now = System.nanoTime()
             val elapsed = now - lastFpsTimestamp
             if (elapsed >= 1_000_000_000L) {
-                val fps = (frameCount * 1_000_000_000.0 / elapsed).toFloat()
+                currentMeasuredFps = (frameCount * 1_000_000_000.0 / elapsed).toFloat()
                 frameCount = 0
                 lastFpsTimestamp = now
-                _state.update { it.copy(measuredFps = fps) }
             }
 
-            // Tensor G4 Hardware AE readout sync (throttled to 5Hz to prevent recomposition flooding)
+            // Tensor G4 Hardware AE readout sync (throttled & only emits when displayed values actually change)
             val nowMs = SystemClock.uptimeMillis()
-            val isUsingHardwareAe = !_state.value.isManualExposure || _state.value.isAutoIso
-            if (isUsingHardwareAe && (nowMs - lastAutoExposureReadoutTime >= 200L)) {
+            val curState = _state.value
+            val isUsingHardwareAe = !curState.isManualExposure || curState.isAutoIso
+            val readoutIntervalMs = if (curState.isRecording) 500L else 200L
+            if (isUsingHardwareAe && (nowMs - lastAutoExposureReadoutTime >= readoutIntervalMs)) {
                 val actualExposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 val actualIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
                 if (actualIso != null) {
-                    val expDiff = if (actualExposure != null) Math.abs(actualExposure - _state.value.shutterSpeedNs) else 0L
-                    val isoDiff = Math.abs(actualIso - _state.value.iso)
-                    if (isoDiff >= 1 || (!_state.value.isManualExposure && expDiff > 500_000L)) {
+                    val isoChanged = if (curState.isRecording) {
+                        Math.abs(actualIso - curState.iso) >= 2
+                    } else {
+                        actualIso != curState.iso
+                    }
+                    val shutterDisplayedChanged = !curState.isManualExposure &&
+                            curState.shutterUnit == ShutterUnit.SPEED &&
+                            actualExposure != null &&
+                            ColorMath.formatShutterSpeed(actualExposure) != ColorMath.formatShutterSpeed(curState.shutterSpeedNs)
+                    if (isoChanged || shutterDisplayedChanged) {
                         lastAutoExposureReadoutTime = nowMs
                         _state.update {
                             it.copy(
-                                iso = actualIso,
-                                shutterSpeedNs = if (!it.isManualExposure && actualExposure != null) actualExposure else it.shutterSpeedNs
+                                iso = if (isoChanged) actualIso else it.iso,
+                                shutterSpeedNs = if (shutterDisplayedChanged && actualExposure != null) actualExposure else it.shutterSpeedNs
                             )
                         }
                     }
                 }
-            } else if (!_state.value.isAutoIso) {
+            } else if (!curState.isAutoIso) {
                 autoIsoSustainedFrames = 0
                 framesSinceLastHardwareIsoUpdate = 0
             }
 
-            // Sync actual focus distance if in auto focus (throttled to 5Hz)
-            if (_state.value.focusMode != FocusMode.MANUAL && (nowMs - lastAutoFocusReadoutTime >= 200L)) {
+            // Sync actual focus distance if in auto focus (skip state emission while recording to avoid HUD churn)
+            if (!curState.isRecording && curState.focusMode != FocusMode.MANUAL && (nowMs - lastAutoFocusReadoutTime >= 200L)) {
                 val actualFocusDist = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
-                if (actualFocusDist != null && Math.abs(actualFocusDist - _state.value.focusDistance) > 0.05f) {
+                if (actualFocusDist != null && Math.abs(actualFocusDist - curState.focusDistance) > 0.05f) {
                     lastAutoFocusReadoutTime = nowMs
                     _state.update { it.copy(focusDistance = actualFocusDist) }
                 }
@@ -2556,16 +2578,31 @@ class Camera2Controller(
         thermal: ThermalStatus,
         micConnected: Boolean
     ) {
+        val cur = _state.value
+        val bitrateBytesPerSec = (cur.targetBitrateMbps * 1_000_000L) / 8L
+        val remainingMins = if (bitrateBytesPerSec > 0) {
+            ((storageGb * 1_000_000_000L) / (bitrateBytesPerSec * 60L)).toInt()
+        } else 120
+
+        if (battery == cur.batteryPercent &&
+            storageGb.toInt() == cur.remainingStorageGb.toInt() &&
+            remainingMins == cur.remainingRecordingMinutes &&
+            thermal == cur.thermalStatus &&
+            micConnected == cur.isExternalMicConnected
+        ) {
+            return
+        }
+
         _state.update {
-            val bitrateBytesPerSec = (it.targetBitrateMbps * 1_000_000L) / 8L
-            val remainingMins = if (bitrateBytesPerSec > 0) {
-                ((storageGb * 1_000_000_000L) / (bitrateBytesPerSec * 60L)).toInt()
+            val brBytesPerSec = (it.targetBitrateMbps * 1_000_000L) / 8L
+            val remMins = if (brBytesPerSec > 0) {
+                ((storageGb * 1_000_000_000L) / (brBytesPerSec * 60L)).toInt()
             } else 120
 
             it.copy(
                 batteryPercent = battery,
                 remainingStorageGb = storageGb,
-                remainingRecordingMinutes = remainingMins,
+                remainingRecordingMinutes = remMins,
                 thermalStatus = thermal,
                 isExternalMicConnected = micConnected
             )
@@ -2578,6 +2615,7 @@ class Camera2Controller(
 
     fun setRecordingActive(active: Boolean, path: String? = null) {
         if (active) lastMetricsUpdateTime = 0L
+        _recordingTimerSeconds.value = 0L
         hlgGlRenderer?.setRecordingActive(active)
         _state.update {
             it.copy(
@@ -2591,32 +2629,29 @@ class Camera2Controller(
 
     fun updateAudioLevels(peakL: Float, peakR: Float) {
         val now = SystemClock.uptimeMillis()
-        val throttleMs = if (_state.value.isRecording) 83L else 66L // 12Hz while recording, ~15Hz in standby
+        val throttleMs = if (_state.value.isRecording) 125L else 83L // 8Hz while recording, 12Hz standby
         if (now - lastAudioUpdateTime < throttleMs) {
             return
         }
         lastAudioUpdateTime = now
-        _state.update {
-            it.copy(audioPeakDbL = peakL, audioPeakDbR = peakR)
+        val qL = Math.round(peakL).toFloat()
+        val qR = Math.round(peakR).toFloat()
+        val next = qL to qR
+        if (_audioLevels.value != next) {
+            _audioLevels.value = next
         }
     }
 
     fun updateRecordingMetrics(seconds: Long, bytes: Long, droppedFrames: Int) {
-        val now = SystemClock.uptimeMillis()
-        if (seconds == _state.value.recordingTimeSeconds && now - lastMetricsUpdateTime < 1000L) {
-            return // 1Hz UI timer & byte readout throttle
-        }
-        lastMetricsUpdateTime = now
-        _state.update {
-            it.copy(
-                recordingTimeSeconds = seconds,
-                recordedBytes = bytes,
-                droppedFramesCount = droppedFrames
-            )
+        if (seconds != _recordingTimerSeconds.value) {
+            _recordingTimerSeconds.value = seconds
         }
     }
 
     fun updateHistogramData(data: HistogramData) {
+        // Never update histogram/waveform UI during active recording
+        if (_state.value.isRecording) return
+
         // Calculate scene luminance and highlight clipping from lumaBins
         var totalWeight = 0f
         var weightedLuma = 0f
@@ -2637,38 +2672,29 @@ class Camera2Controller(
             val avgLuma = weightedLuma / totalWeight
             val highlightRatio = highClipWeight / totalWeight
 
-            // ND Needed: at minimum ISO and highlights still clipping
             val isAtMinIso = currentContinuousIso <= (activeRange.lower + 15f)
             if (isAtMinIso && highlightRatio > 0.04f && avgLuma > 0.45f) {
                 ndNeeded = true
             }
 
-            // Native Tensor G4 Hardware AE handles Auto-ISO; keep software glide state cleared
             latestEvError = 0f
             autoIsoSustainedFrames = 0
         }
 
         val now = SystemClock.uptimeMillis()
-        val currentIsoReadout = if (_state.value.isAutoIso || !_state.value.isManualExposure) {
-            _state.value.iso
-        } else {
-            currentEffectiveIso.roundToInt()
-        }
-        if (now - lastHistogramUpdateTime < 83L) { // 12Hz throttle (1000ms / 12 ~= 83ms)
+        if (now - lastHistogramUpdateTime < 100L) {
             pendingHistogramData = data
             if (!isHistogramDispatchScheduled) {
                 isHistogramDispatchScheduled = true
                 scope.launch(Dispatchers.Default) {
-                    kotlinx.coroutines.delay(83L)
+                    kotlinx.coroutines.delay(100L)
                     isHistogramDispatchScheduled = false
+                    if (_state.value.isRecording) return@launch
                     val latest = pendingHistogramData
                     if (latest != null) {
-                        _state.update {
-                            it.copy(
-                                histogramData = latest,
-                                isNdNeeded = ndNeeded,
-                                iso = currentIsoReadout
-                            )
+                        _histogramData.value = latest
+                        if (_state.value.isNdNeeded != ndNeeded) {
+                            _state.update { it.copy(isNdNeeded = ndNeeded) }
                         }
                     }
                 }
@@ -2676,14 +2702,9 @@ class Camera2Controller(
             return
         }
         lastHistogramUpdateTime = now
-        scope.launch(Dispatchers.Default) {
-            _state.update {
-                it.copy(
-                    histogramData = data,
-                    isNdNeeded = ndNeeded,
-                    iso = currentIsoReadout
-                )
-            }
+        _histogramData.value = data
+        if (_state.value.isNdNeeded != ndNeeded) {
+            _state.update { it.copy(isNdNeeded = ndNeeded) }
         }
     }
 

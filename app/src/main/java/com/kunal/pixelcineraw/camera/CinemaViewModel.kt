@@ -28,6 +28,9 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
     val cameraController = Camera2Controller(application.applicationContext, viewModelScope)
     val state: StateFlow<CinemaState> = cameraController.state
+    val recordingTimerSeconds: StateFlow<Long> = cameraController.recordingTimerSeconds
+    val audioLevels: StateFlow<Pair<Float, Float>> = cameraController.audioLevels
+    val histogramData: StateFlow<HistogramData> = cameraController.histogramData
 
     val audioEngine = AudioEngine(application.applicationContext) { peakL, peakR ->
         cameraController.updateAudioLevels(peakL, peakR)

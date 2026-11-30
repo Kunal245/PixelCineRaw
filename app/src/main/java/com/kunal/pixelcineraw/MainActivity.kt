@@ -34,6 +34,8 @@ import com.kunal.pixelcineraw.camera.ColorProfile
 import com.kunal.pixelcineraw.camera.OrientationLockMode
 import com.kunal.pixelcineraw.ui.CinemaScreen
 import com.kunal.pixelcineraw.ui.theme.PixelCineRawTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
 
@@ -56,13 +58,23 @@ class MainActivity : ComponentActivity() {
 
         startOrientationListener()
 
+        val initialState = cinemaViewModel.state.value
+        val initialColorProfile = initialState.colorProfile
+        val initialOrientationSpec = initialState.isRecording to initialState.orientationLockMode
+
         setContent {
             PixelCineRawTheme {
-                val state by cinemaViewModel.state.collectAsStateWithLifecycle()
+                val colorProfile by remember(cinemaViewModel) {
+                    cinemaViewModel.state.map { it.colorProfile }.distinctUntilChanged()
+                }.collectAsStateWithLifecycle(initialValue = initialColorProfile)
+
+                val orientationSpec by remember(cinemaViewModel) {
+                    cinemaViewModel.state.map { it.isRecording to it.orientationLockMode }.distinctUntilChanged()
+                }.collectAsStateWithLifecycle(initialValue = initialOrientationSpec)
 
                 // True HDR Display Mode: Boost Pixel 9a OLED peak brightness when HLG or HDR10+ mode is active
-                LaunchedEffect(state.colorProfile) {
-                    val isHdr = state.colorProfile == ColorProfile.HLG_10BIT || state.colorProfile == ColorProfile.HDR10_PLUS
+                LaunchedEffect(colorProfile) {
+                    val isHdr = colorProfile == ColorProfile.HLG_10BIT || colorProfile == ColorProfile.HDR10_PLUS
                     window.colorMode = if (isHdr) {
                         ActivityInfo.COLOR_MODE_HDR
                     } else {
@@ -71,8 +83,9 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Orientation Lock & Hold: Enforces user-selected lock and auto-holds orientation during recording
-                LaunchedEffect(state.isRecording, state.orientationLockMode) {
-                    if (state.isRecording) {
+                LaunchedEffect(orientationSpec) {
+                    val (isRecording, orientationLockMode) = orientationSpec
+                    if (isRecording) {
                         val isPortraitCurrently = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
                         if (isPortraitCurrently) {
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
@@ -90,7 +103,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } else {
-                        requestedOrientation = when (state.orientationLockMode) {
+                        requestedOrientation = when (orientationLockMode) {
                             OrientationLockMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
                             OrientationLockMode.LOCK_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             OrientationLockMode.LOCK_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

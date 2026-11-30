@@ -56,7 +56,7 @@ data class CinemaState(
         CustomResolution.FHD_1080P
     ),
     val videoCodec: VideoCodec = VideoCodec.HEVC_10BIT,
-    val targetBitrateMbps: Int = 150, // Default 150 Mbps VBR 10-bit GOP for Tensor G4
+    val targetBitrateMbps: Int = 100, // Default 100 Mbps VBR 10-bit GOP for sustained 60fps thermal headroom
     val ispMode: IspMode = IspMode.CINEMA,
     val intraFrameMode: IntraFrameMode = IntraFrameMode.GOP_LONG,
     val encoderChromaBadge: String = "10B 4:2:0 GOP",

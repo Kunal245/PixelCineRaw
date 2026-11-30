@@ -1,13 +1,8 @@
 package com.kunal.pixelcineraw.ui
 
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -38,9 +33,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kunal.pixelcineraw.camera.*
 import com.kunal.pixelcineraw.ui.theme.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
 
 private val TabularTextStyle = TextStyle(fontFeatureSettings = TABULAR_NUMS)
 
@@ -58,9 +57,8 @@ fun DynamicIslandTelemetryCapsule(
     state: CinemaState,
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
-    recordingSeconds: Long,
-    peakL: Float,
-    peakR: Float,
+    recordingTimerFlow: StateFlow<Long>,
+    audioLevelsFlow: StateFlow<Pair<Float, Float>>,
     onAutoShutterClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -75,17 +73,6 @@ fun DynamicIslandTelemetryCapsule(
         targetValue = if (isExpanded && !isRec) 180f else 0f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.82f),
         label = "capsuleChevron"
-    )
-
-    val infiniteTransition = rememberInfiniteTransition(label = "CapsuleTallyPulse")
-    val tallyAlpha by infiniteTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 550),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "CapsuleTallyAlpha"
     )
 
     val resTitle = when {
@@ -122,11 +109,6 @@ fun DynamicIslandTelemetryCapsule(
         else -> CinemaAutoGreen
     }
 
-    val hours = recordingSeconds / 3600L
-    val mins = (recordingSeconds % 3600L) / 60L
-    val secs = recordingSeconds % 60L
-    val timecode = String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
-
     Row(
         modifier = modifier
             .height(36.dp)
@@ -160,26 +142,17 @@ fun DynamicIslandTelemetryCapsule(
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (isRec) {
-            // Recording Cinema Tally Capsule
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .graphicsLayer { alpha = if (!state.isRecordingPaused) tallyAlpha else 0.45f }
-                    .drawBehind { drawCircle(CinemaCrimson) }
-            )
+            // Recording Cinema Tally Capsule (isolated leaf composables prevent tree-wide recomposition)
+            RecordingTallyDot(isPaused = state.isRecordingPaused)
 
-            Text(
-                text = if (state.isRecordingPaused) "PAUSED" else timecode,
-                color = if (state.isRecordingPaused) CinemaAmber else CinemaWhite,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Black,
-                fontFamily = FontFamily.Monospace,
-                style = TabularTextStyle
+            RecordingTimecodeText(
+                isPaused = state.isRecordingPaused,
+                recordingTimerFlow = recordingTimerFlow
             )
 
             CapsuleDivider()
 
-            CompactStereoVuMeter(peakL = peakL, peakR = peakR)
+            CompactStereoVuMeter(audioLevelsFlow = audioLevelsFlow)
 
             CapsuleDivider()
 
@@ -420,16 +393,16 @@ fun FormatColorQuickSheet(
         }
 
         // 4. Bitrate + Compression
-        val bitrateOptions = listOf(80, 120, 180, 240)
+        val bitrateOptions = listOf(50, 80, 100, 150)
         val selectedBitrateIdx = when {
-            state.targetBitrateMbps <= 100 -> 0
-            state.targetBitrateMbps in 101..150 -> 1
-            state.targetBitrateMbps in 151..210 -> 2
+            state.targetBitrateMbps <= 65 -> 0
+            state.targetBitrateMbps in 66..90 -> 1
+            state.targetBitrateMbps in 91..125 -> 2
             else -> 3
         }
         QuickSheetSegmentedRow(
             title = "BITRATE (${state.encoderChromaBadge})",
-            items = listOf("80M", "120M", "180M", "240M"),
+            items = listOf("50M", "80M", "100M", "150M"),
             selectedIndex = selectedBitrateIdx
         ) { idx ->
             onBitrateSelected(bitrateOptions[idx])
@@ -690,8 +663,55 @@ fun resolveCinemaResolution(tier: String, aspect: String, supported: List<Custom
 }
 
 @Composable
-fun CompactStereoVuMeter(peakL: Float, peakR: Float, modifier: Modifier = Modifier) {
+private fun RecordingTallyDot(isPaused: Boolean) {
+    var visible by remember { mutableStateOf(true) }
+    LaunchedEffect(isPaused) {
+        if (isPaused) {
+            visible = true
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(1.seconds)
+            visible = !visible
+        }
+    }
+    Box(
+        modifier = Modifier
+            .size(7.dp)
+            .graphicsLayer { alpha = if (isPaused) 0.45f else if (visible) 1.0f else 0.28f }
+            .drawBehind { drawCircle(CinemaCrimson) }
+    )
+}
+
+@Composable
+private fun RecordingTimecodeText(
+    isPaused: Boolean,
+    recordingTimerFlow: StateFlow<Long>
+) {
+    val recordingSeconds by recordingTimerFlow.collectAsStateWithLifecycle()
+    val hours = recordingSeconds / 3600L
+    val mins = (recordingSeconds % 3600L) / 60L
+    val secs = recordingSeconds % 60L
+    val timecode = String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+
+    Text(
+        text = if (isPaused) "PAUSED" else timecode,
+        color = if (isPaused) CinemaAmber else CinemaWhite,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Black,
+        fontFamily = FontFamily.Monospace,
+        style = TabularTextStyle
+    )
+}
+
+@Composable
+fun CompactStereoVuMeter(
+    audioLevelsFlow: StateFlow<Pair<Float, Float>>,
+    modifier: Modifier = Modifier
+) {
+    val levelsState = audioLevelsFlow.collectAsStateWithLifecycle()
     Canvas(modifier = modifier.width(34.dp).height(10.dp)) {
+        val (peakL, peakR) = levelsState.value
         val w = size.width
         val barH = size.height / 2f - 1f
         val r = CornerRadius(1.5.dp.toPx())

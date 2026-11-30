@@ -23,10 +23,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kunal.pixelcineraw.camera.CinemaState
 import com.kunal.pixelcineraw.camera.ColorProfile
 import com.kunal.pixelcineraw.camera.FrameGuide
 import com.kunal.pixelcineraw.camera.HistogramData
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 /**
@@ -36,6 +38,7 @@ import kotlin.math.roundToInt
 @Composable
 fun MonitoringOverlays(
     state: CinemaState,
+    histogramDataFlow: StateFlow<HistogramData>,
     modifier: Modifier = Modifier
 ) {
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -87,7 +90,7 @@ fun MonitoringOverlays(
         // 5. Real-Time Movable RGB / Luma Histogram (Top Right HUD, safe from Dynamic Island & Side Deck)
         if (state.showHistogram) {
             MovableHistogramHUD(
-                data = state.histogramData,
+                histogramDataFlow = histogramDataFlow,
                 isHlg = state.colorProfile == ColorProfile.HLG_10BIT,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -100,7 +103,7 @@ fun MonitoringOverlays(
         // 5b. Luma Waveform Monitor HUD
         if (state.showWaveform) {
             LumaWaveformHUD(
-                data = state.histogramData,
+                histogramDataFlow = histogramDataFlow,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .statusBarsPadding()
@@ -308,10 +311,11 @@ fun FocusPeakingOverlay(color: Color, sensitivity: Float) {
  */
 @Composable
 fun MovableHistogramHUD(
-    data: HistogramData,
+    histogramDataFlow: StateFlow<HistogramData>,
     isHlg: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val data by histogramDataFlow.collectAsStateWithLifecycle()
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
 
@@ -425,9 +429,10 @@ fun MovableHistogramHUD(
 
 @Composable
 fun LumaWaveformHUD(
-    data: HistogramData,
+    histogramDataFlow: StateFlow<HistogramData>,
     modifier: Modifier = Modifier
 ) {
+    val data by histogramDataFlow.collectAsStateWithLifecycle()
     var offsetX by remember { mutableStateOf(0f) }
     var offsetY by remember { mutableStateOf(0f) }
 
