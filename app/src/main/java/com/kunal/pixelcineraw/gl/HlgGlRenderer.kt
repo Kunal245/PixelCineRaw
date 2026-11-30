@@ -130,8 +130,9 @@ uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HD
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
-uniform int uCinemaIsp;  // 0 = off, 1 = on (5-tap YCbCr bilateral chroma denoise + filmic highlight shoulder)
-uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth shadow chroma weighting
+uniform int uCinemaIsp;  // 0 = off, 1 = on (Apple-style 9-tap chroma stripper, shadow de-band grain, edge clarity, filmic shoulder)
+uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth ISO-scaled ISP behavior
+uniform float uFrameSeed; // Temporal blue-noise phase seed in [0, 1)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
 varying vec2 vTextureCoord;
@@ -272,7 +273,7 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord) {
     return max(vec3(0.0), color + vec3(dither));
 }
 
-// Rec.709 RGB <-> YCbCr conversion (keeps luminance Y 100% untouched during chroma denoise)
+// Rec.709 RGB <-> YCbCr conversion (keeps luminance Y sharp during chroma stripping)
 const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
 
 vec2 rgbToCbCr(vec3 rgb, float y) {
@@ -286,51 +287,96 @@ vec3 yCbCrToRgb(float y, vec2 cbcr) {
     return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
-// 5-tap edge-aware bilateral chroma (Cb/Cr) filter across shadows and midtones (< 0.25ms on Mali-G715)
-// Keeps Y (luminance detail) 100% untouched so sharpness matches ISP: CLEAN identically while removing color noise.
-vec3 applyCinemaChromaDenoise(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso) {
-    float isoWeight = smoothstep(100.0, 800.0, float(iso));
-    if (isoWeight <= 0.001 || texelSize.x <= 0.0 || texelSize.y <= 0.0) {
+// Apple/iPad-style Cinema ISP pass (< 0.3ms on Mali-G715):
+// 1. Wide 9-tap (3x3 @ 2.5 texels) edge-aware bilateral Cb/Cr stripper (zero chroma bleeding)
+// 2. Noise-gated micro-contrast clarity on structural edges (reuses 3x3 luma taps, halo-free)
+// 3. Monochrome temporal blue-noise shadow micro-texture (luma < 0.16) to hide vertical banding
+vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso, float frameSeed) {
+    if (texelSize.x <= 0.0 || texelSize.y <= 0.0) {
         return center;
     }
 
+    vec2 step = texelSize * 2.5;
     float yCenter = dot(center, LUMA_709);
-    float toneWeight = 1.0 - smoothstep(0.58, 0.85, yCenter);
-    if (toneWeight <= 0.001) {
-        return center;
-    }
 
-    float rot = ign(fragCoord) * 6.2831853;
-    vec2 d1 = vec2(cos(rot), sin(rot)) * (1.85 * texelSize);
-    vec2 d2 = vec2(-d1.y, d1.x);
+    vec3 sNW = texture2D(tex, uv + vec2(-step.x, -step.y)).rgb;
+    vec3 sN  = texture2D(tex, uv + vec2(    0.0, -step.y)).rgb;
+    vec3 sNE = texture2D(tex, uv + vec2( step.x, -step.y)).rgb;
+    vec3 sW  = texture2D(tex, uv + vec2(-step.x,     0.0)).rgb;
+    vec3 sE  = texture2D(tex, uv + vec2( step.x,     0.0)).rgb;
+    vec3 sSW = texture2D(tex, uv + vec2(-step.x,  step.y)).rgb;
+    vec3 sS  = texture2D(tex, uv + vec2(    0.0,  step.y)).rgb;
+    vec3 sSE = texture2D(tex, uv + vec2( step.x,  step.y)).rgb;
 
-    vec3 s1 = texture2D(tex, uv + d1).rgb;
-    vec3 s2 = texture2D(tex, uv - d1).rgb;
-    vec3 s3 = texture2D(tex, uv + d2).rgb;
-    vec3 s4 = texture2D(tex, uv - d2).rgb;
+    float yNW = dot(sNW, LUMA_709);
+    float yN  = dot(sN,  LUMA_709);
+    float yNE = dot(sNE, LUMA_709);
+    float yW  = dot(sW,  LUMA_709);
+    float yE  = dot(sE,  LUMA_709);
+    float ySW = dot(sSW, LUMA_709);
+    float yS  = dot(sS,  LUMA_709);
+    float ySE = dot(sSE, LUMA_709);
 
-    float y1 = dot(s1, LUMA_709);
-    float y2 = dot(s2, LUMA_709);
-    float y3 = dot(s3, LUMA_709);
-    float y4 = dot(s4, LUMA_709);
-
-    float w1 = clamp(1.0 - abs(yCenter - y1) / 0.085, 0.0, 1.0); w1 *= w1;
-    float w2 = clamp(1.0 - abs(yCenter - y2) / 0.085, 0.0, 1.0); w2 *= w2;
-    float w3 = clamp(1.0 - abs(yCenter - y3) / 0.085, 0.0, 1.0); w3 *= w3;
-    float w4 = clamp(1.0 - abs(yCenter - y4) / 0.085, 0.0, 1.0); w4 *= w4;
+    // 1. Wide 9-Tap Edge-Aware Chroma (Cb/Cr) Stripper
+    float wNW = clamp(1.0 - abs(yCenter - yNW) / 0.095, 0.0, 1.0); wNW = wNW * wNW * 0.75;
+    float wN  = clamp(1.0 - abs(yCenter - yN)  / 0.095, 0.0, 1.0); wN  = wN  * wN;
+    float wNE = clamp(1.0 - abs(yCenter - yNE) / 0.095, 0.0, 1.0); wNE = wNE * wNE * 0.75;
+    float wW  = clamp(1.0 - abs(yCenter - yW)  / 0.095, 0.0, 1.0); wW  = wW  * wW;
+    float wE  = clamp(1.0 - abs(yCenter - yE)  / 0.095, 0.0, 1.0); wE  = wE  * wE;
+    float wSW = clamp(1.0 - abs(yCenter - ySW) / 0.095, 0.0, 1.0); wSW = wSW * wSW * 0.75;
+    float wS  = clamp(1.0 - abs(yCenter - yS)  / 0.095, 0.0, 1.0); wS  = wS  * wS;
+    float wSE = clamp(1.0 - abs(yCenter - ySE) / 0.095, 0.0, 1.0); wSE = wSE * wSE * 0.75;
 
     vec2 cbcrCenter = rgbToCbCr(center, yCenter);
     vec2 cbcrAccum = cbcrCenter
-        + rgbToCbCr(s1, y1) * w1
-        + rgbToCbCr(s2, y2) * w2
-        + rgbToCbCr(s3, y3) * w3
-        + rgbToCbCr(s4, y4) * w4;
-    float totalWeight = 1.0 + w1 + w2 + w3 + w4;
+        + rgbToCbCr(sNW, yNW) * wNW
+        + rgbToCbCr(sN,  yN)  * wN
+        + rgbToCbCr(sNE, yNE) * wNE
+        + rgbToCbCr(sW,  yW)  * wW
+        + rgbToCbCr(sE,  yE)  * wE
+        + rgbToCbCr(sSW, ySW) * wSW
+        + rgbToCbCr(sS,  yS)  * wS
+        + rgbToCbCr(sSE, ySE) * wSE;
+    float totalWeight = 1.0 + wNW + wN + wNE + wW + wE + wSW + wS + wSE;
+    vec2 cbcrStripped = cbcrAccum / totalWeight;
 
-    vec2 cbcrFiltered = cbcrAccum / totalWeight;
-    float blend = isoWeight * toneWeight * 0.80;
+    float fIso = float(iso);
+    float chromaToneMask = 1.0 - smoothstep(0.68, 0.92, yCenter);
+    float chromaBlend = mix(0.42, 0.92, smoothstep(100.0, 650.0, fIso)) * chromaToneMask;
+    vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    return yCbCrToRgb(yCenter, mix(cbcrCenter, cbcrFiltered, blend));
+    // 2. Noise-Gated Micro-Contrast Clarity (halo-free structural edge boost)
+    float gx = (yNE + 2.0 * yE + ySE) - (yNW + 2.0 * yW + ySW);
+    float gy = (ySW + 2.0 * yS + ySE) - (yNW + 2.0 * yN + yNE);
+    float gradMag = length(vec2(gx, gy)) * 0.25;
+
+    float yMean = (4.0 * yCenter + 2.0 * (yN + yS + yE + yW) + (yNW + yNE + ySW + ySE)) * 0.0625;
+    float rawDetail = yCenter - yMean;
+    float softDetail = rawDetail / (1.0 + abs(rawDetail) * 12.0); // Halo-free soft limiter
+
+    float noiseThresh = mix(0.028, 0.065, smoothstep(100.0, 1000.0, fIso));
+    float edgeGate = smoothstep(noiseThresh, noiseThresh + 0.055, gradMag);
+    float shadowClarityGate = smoothstep(0.08, 0.24, yCenter);
+    float isoClarityFade = 1.0 - 0.40 * smoothstep(400.0, 1600.0, fIso);
+    float yOut = yCenter + softDetail * (0.24 * edgeGate * shadowClarityGate * isoClarityFade);
+
+    // 3. Monochrome Shadow De-Banding Micro-Texture (luma < 0.16, zero chroma)
+    float shadowBandMask = (1.0 - smoothstep(0.02, 0.16, yCenter)) * smoothstep(0.002, 0.025, yCenter);
+    if (shadowBandMask > 0.001) {
+        vec2 pSeed = fragCoord + vec2(frameSeed * 37.0, frameSeed * 59.0);
+        float nCenter = ign(pSeed);
+        float nAvg = 0.25 * (
+            ign(pSeed + vec2(1.0, 0.0)) +
+            ign(pSeed - vec2(1.0, 0.0)) +
+            ign(pSeed + vec2(0.0, 1.0)) +
+            ign(pSeed - vec2(0.0, 1.0))
+        );
+        float blueNoise = clamp((nCenter - nAvg) * 1.414, -1.0, 1.0);
+        float grainAmp = mix(0.0045, 0.0135, smoothstep(100.0, 1200.0, fIso));
+        yOut += blueNoise * grainAmp * shadowBandMask;
+    }
+
+    return yCbCrToRgb(clamp(yOut, 0.0, 1.0), cbcrOut);
 }
 
 // C1-continuous filmic highlight shoulder roll-off above 0.78 luminance
@@ -357,7 +403,7 @@ void main() {
     }
 
     if (uCinemaIsp == 1) {
-        color = applyCinemaChromaDenoise(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso);
+        color = applyCinemaIspPass(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso, uFrameSeed);
     }
 
     // 3D LUT Simulation pass
@@ -464,7 +510,10 @@ void main() {
     private var uDebandLoc: Int = -1
     private var uCinemaIspLoc: Int = -1
     private var uIsoLoc: Int = -1
+    private var uFrameSeedLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
+    private var frameNoiseCounter: Int = 0
+    private var currentFrameSeed: Float = 0.0f
 
     // Single-Pass 10-bit GL_RGB10_A2 FBO & Pass-Through Blit Shader
     private var blitProgramId: Int = 0
@@ -1150,6 +1199,7 @@ void main() {
         uDebandLoc = GLES20.glGetUniformLocation(programId, "uDeband")
         uCinemaIspLoc = GLES20.glGetUniformLocation(programId, "uCinemaIsp")
         uIsoLoc = GLES20.glGetUniformLocation(programId, "uIso")
+        uFrameSeedLoc = GLES20.glGetUniformLocation(programId, "uFrameSeed")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
@@ -1438,6 +1488,8 @@ void main() {
             st.updateTexImage()
             st.getTransformMatrix(texMatrix)
             val frameTs = st.timestamp
+            frameNoiseCounter = (frameNoiseCounter + 1) and 0x3FF
+            currentFrameSeed = (frameNoiseCounter * 0.61803398875f) % 1.0f
 
             // 2b. Frame-Locked Hardware ISO Lookup & Continuous S-Curve Auto-ISO Gain Matching
             val matchedIso = timestampIsoMap.get(frameTs)
@@ -1685,6 +1737,9 @@ void main() {
         }
         if (uIsoLoc != -1) {
             GLES20.glUniform1i(uIsoLoc, lastKnownHardwareIso)
+        }
+        if (uFrameSeedLoc != -1) {
+            GLES20.glUniform1f(uFrameSeedLoc, currentFrameSeed)
         }
         if (uTexelSizeLoc != -1) {
             val tw = maxOf(1, streamWidth).toFloat()

@@ -74,7 +74,7 @@ enum class ColorProfile(val label: String, val description: String) {
 }
 
 enum class IspMode(val label: String, val shortLabel: String, val description: String) {
-    CINEMA("CINEMA", "CINEMA", "100% raw optical luma sharpness (EDGE OFF + NR OFF) with GPU YCbCr chroma denoise"),
+    CINEMA("CINEMA", "CINEMA", "Apple-style hybrid cinema ISP: 9-tap YCbCr chroma stripper, shadow de-banding grain, and edge clarity"),
     CLEAN("RAW/CLEAN", "CLEAN", "Pure raw sensor texture: EDGE OFF and NOISE_REDUCTION OFF"),
     STOCK("STOCK", "STOCK", "Standard OEM processing with fast sharpening and noise reduction")
 }

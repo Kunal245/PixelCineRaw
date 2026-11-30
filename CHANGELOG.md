@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.3] — 2026-11-30
+
+### Apple/iPad-Style Cinema ISP Shader (`HlgGlRenderer.kt`)
+- **Wide 9-Tap Edge-Aware Chroma (`Cb/Cr`) Stripper:** Expanded `ISP: CINEMA` chroma denoising to a `2.5`-texel `3×3` neighborhood in Rec.709 YCbCr space weighted by luminance edge similarity so red, green, and blue sensor color speckles are stripped without bleeding color edges or smearing luma.
+- **Monochrome Shadow De-Banding Micro-Texture (`luma < 0.16`):** Added a purely monochrome (zero-chroma) temporal blue-noise micro-texture inside deep shadows scaled smoothly by `uIso` to mask sensor vertical banding lines and replace raw digital blotches with clean film-like grain.
+- **Noise-Gated Micro-Contrast Clarity:** Added halo-free mid-frequency contrast enhancement gated on structural edges (`|gradY| > threshold`) and masked out of deep shadows so textures look crisp without amplifying shadow noise.
+
+---
+
 ## [v2.1.2] — 2026-11-30
 
 ### 100% Optical Luma Sharpness + GPU YCbCr Bilateral Chroma Denoise
