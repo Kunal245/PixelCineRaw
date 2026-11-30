@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.9] — 2026-11-30
+
+### Apple-Style Linear Pre-HDR Optical Black Clamp (`HlgGlRenderer.kt`)
+- **Linear Dark-Current Pedestal Subtraction:** Removed post-curve chroma desaturation gates so dim walls and fabrics never lose saturation, and instead subtract an ISO-scaled CMOS dark-current pedestal (`mix(0.0, 0.0045, smoothstep(450.0, 1500.0, fIso)) * vec3(1.15, 0.92, 1.08)`) directly in linear RGB space **before** `Rec.2020` conversion and `HLG10` / `HDR10+` PQ encoding.
+- **Zero-Black Dither Guard:** Smoothly fades triangular spatial dither to zero at linear `0.000` so clamped covered-lens darkness renders pure black without HDR OETF amplification.
+
+---
+
 ## [v2.1.8] — 2026-11-30
 
 ### Chroma-Coherence Noise Gate (`HlgGlRenderer.kt`)

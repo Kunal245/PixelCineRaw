@@ -265,11 +265,14 @@ vec3 applyDebandFast(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 cente
 }
 
 // Static triangular spatial dither: amplitude = 0.25 / 255.0 right before HLG/PQ curve
+// Faded cleanly to zero at black (0.0) so covered-lens / clamped optical black never receives false HDR static
 vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord) {
+    float peak = max(color.r, max(color.g, color.b));
+    float blackFade = smoothstep(0.0, 0.002, peak);
     float n1 = ign(fragCoord);
     float n2 = ign(fragCoord + vec2(1.7, 3.1));
     float tri = (n1 + n2 - 1.0); // Triangular PDF centered at 0.0 in [-1.0, 1.0]
-    float dither = tri * (0.25 / 255.0);
+    float dither = tri * (0.25 / 255.0) * blackFade;
     return max(vec3(0.0), color + vec3(dither));
 }
 
@@ -288,8 +291,8 @@ vec3 yCbCrToRgb(float y, vec2 cbcr) {
 }
 
 // Apple/iPad-style Cinema ISP pass (< 0.8ms on Mali-G715):
-// 1. Wide 10.0-texel + inner 2.0-texel edge-aware bilateral Cb/Cr stripper (kills 8-12px color blotches, zero bleed)
-// 2. Deep-shadow chroma neutralizer (luma < 0.09) to eliminate reddish/magenta sensor pedestal tint
+// 1. Wide 10.0-texel + inner 2.0-texel edge-aware bilateral Cb/Cr stripper (color-preserving, zero bleed)
+// 2. Edge-preserving flat-shadow luma denoise (|gradY| < threshold && y < 0.25) + crisp structural edge clarity
 // 3. Edge-preserving flat-shadow luma denoise (|gradY| < threshold && y < 0.25) + crisp structural edge clarity
 vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso, float frameSeed) {
     if (texelSize.x <= 0.0 || texelSize.y <= 0.0) {
@@ -374,18 +377,10 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
     vec2 cbcrStripped = cbcrAccum / totalChromaWeight;
 
     float chromaToneMask = 1.0 - smoothstep(0.75, 0.96, yCenter);
-    float chromaBlend = mix(0.78, 0.98, smoothstep(100.0, 600.0, fIso)) * chromaToneMask;
+    float chromaBlend = mix(0.68, 0.94, smoothstep(100.0, 700.0, fIso)) * chromaToneMask;
     vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    // 2. Chroma-Coherence Noise Gate: keeps 100% of real dim object colors (chromaMag >= 0.038)
-    // while pulling low-coherence high-ISO sensor pedestal red/magenta noise (yCenter < 0.22) to neutral
-    float chromaMag = length(cbcrStripped);
-    float noiseGate = (1.0 - smoothstep(0.015, 0.038, chromaMag))
-        * (1.0 - smoothstep(0.10, 0.22, yCenter))
-        * smoothstep(350.0, 1200.0, fIso);
-    cbcrOut = mix(cbcrOut, vec2(0.0), noiseGate);
-
-    // 3. Edge-Preserving Flat-Shadow Luma Denoise + Crisp Structural Detail
+    // 2. Edge-Preserving Flat-Shadow Luma Denoise + Crisp Structural Detail
     float gx = (yNE + 2.0 * yE + ySE) - (yNW + 2.0 * yW + ySW);
     float gy = (ySW + 2.0 * yS + ySE) - (yNW + 2.0 * yN + yNE);
     float gradMag = length(vec2(gx, gy)) * 0.25;
@@ -495,9 +490,21 @@ void main() {
         color = applyFilmicHighlightRollOff(color);
     }
 
+    // Apple-style Linear Pre-HDR Optical Black Clamp:
+    // Subtract ISO-scaled CMOS sensor dark-current pedestal (red/blue biased) in linear RGB space
+    // BEFORE Rec.2020 conversion and HLG10 / HDR10+ PQ OETF encoding so dark current isn't amplified 10x into purple static.
+    float blackPedestal = (uCinemaIsp == 1)
+        ? mix(0.0, 0.0045, smoothstep(450.0, 1500.0, float(uIso)))
+        : 0.0;
+    vec3 pedestalVec = blackPedestal * vec3(1.15, 0.92, 1.08);
+
     if (uColorMode == 2) {
-        // HLG / BT.2020 Mode: +1.0 EV (2.0x) linear midtone recovery with scalar luminance roll-off (zero hue shift)
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2)) * uExposureTrim * 2.0;
+        // HLG / BT.2020 Mode: linearize -> optical black clamp -> +1.0 EV (2.0x) midtone recovery -> HLG OETF
+        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
+        if (blackPedestal > 0.0) {
+            linearRgb = max(linearRgb - pedestalVec, vec3(0.0));
+        }
+        linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
         linearRgb *= (compressedLuma / luma);
@@ -506,8 +513,12 @@ void main() {
         vec3 hlgRgb = clamp(encodeHlg(dithered), 0.0, 1.0);
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
-        // HDR10+ (SMPTE ST.2084 PQ): +1.0 EV (2.0x) linear midtone recovery with scalar luminance roll-off (zero hue shift)
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2)) * uExposureTrim * 2.0;
+        // HDR10+ (SMPTE ST.2084 PQ): linearize -> optical black clamp -> +1.0 EV (2.0x) midtone recovery -> PQ OETF
+        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
+        if (blackPedestal > 0.0) {
+            linearRgb = max(linearRgb - pedestalVec, vec3(0.0));
+        }
+        linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
         linearRgb *= (compressedLuma / luma);
@@ -516,16 +527,26 @@ void main() {
         vec3 pqRgb = clamp(encodePq(dithered), 0.0, 1.0);
         gl_FragColor = vec4(pqRgb, 1.0);
     } else if (uColorMode == 1) {
-        // PIXEL-LOG (uColorMode == 1): +1.0 EV (2.0x) midtone recovery with scalar luminance roll-off (zero hue shift)
-        vec3 linearRgb = color * uExposureTrim * 2.0;
+        // PIXEL-LOG (uColorMode == 1): optional linear optical black clamp -> +1.0 EV (2.0x) midtone recovery
+        vec3 baseRgb = color;
+        if (blackPedestal > 0.0) {
+            vec3 lin = max(pow(max(vec3(0.0), baseRgb), vec3(2.2)) - pedestalVec, vec3(0.0));
+            baseRgb = pow(lin, vec3(1.0 / 2.2));
+        }
+        vec3 linearRgb = baseRgb * uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
         linearRgb *= (compressedLuma / luma);
         vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     } else {
-        // REC.709 (uColorMode == 0): clean unmodified Rec.709 output for neutral white highlights
-        vec3 trimmed = color * uExposureTrim;
+        // REC.709 (uColorMode == 0): clean Rec.709 output with optional linear high-ISO black clamp
+        vec3 baseRgb = color;
+        if (blackPedestal > 0.0) {
+            vec3 lin = max(pow(max(vec3(0.0), baseRgb), vec3(2.2)) - pedestalVec, vec3(0.0));
+            baseRgb = pow(lin, vec3(1.0 / 2.2));
+        }
+        vec3 trimmed = baseRgb * uExposureTrim;
         vec3 dithered = clamp(applyTriangularIgnDither(trimmed, gl_FragCoord.xy), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     }
