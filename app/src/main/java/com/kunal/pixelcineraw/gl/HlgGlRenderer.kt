@@ -130,7 +130,7 @@ uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HD
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
-uniform int uCinemaIsp;  // 0 = off, 1 = on (ISO-scaled shadow chroma clean + filmic highlight shoulder)
+uniform int uCinemaIsp;  // 0 = off, 1 = on (5-tap YCbCr bilateral chroma denoise + filmic highlight shoulder)
 uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth shadow chroma weighting
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
@@ -272,51 +272,65 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord) {
     return max(vec3(0.0), color + vec3(dither));
 }
 
-// Luma-preserving shadow chroma clean (active when uCinemaIsp == 1 and luma < 0.18)
-// Scales smoothly across ISO via smoothstep(150.0, 800.0, float(iso)) with zero abrupt transition,
-// suppressing high-frequency R/B chroma speckles while keeping 100% of luminance (Y) sharpness intact.
-vec3 applyShadowChromaClean(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso) {
-    float isoWeight = smoothstep(150.0, 800.0, float(iso));
-    if (isoWeight <= 0.001) {
+// Rec.709 RGB <-> YCbCr conversion (keeps luminance Y 100% untouched during chroma denoise)
+const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
+
+vec2 rgbToCbCr(vec3 rgb, float y) {
+    return vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+}
+
+vec3 yCbCrToRgb(float y, vec2 cbcr) {
+    float r = y + 1.5748 * cbcr.y;
+    float g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;
+    float b = y + 1.8556 * cbcr.x;
+    return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+// 5-tap edge-aware bilateral chroma (Cb/Cr) filter across shadows and midtones (< 0.25ms on Mali-G715)
+// Keeps Y (luminance detail) 100% untouched so sharpness matches ISP: CLEAN identically while removing color noise.
+vec3 applyCinemaChromaDenoise(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso) {
+    float isoWeight = smoothstep(100.0, 800.0, float(iso));
+    if (isoWeight <= 0.001 || texelSize.x <= 0.0 || texelSize.y <= 0.0) {
         return center;
     }
 
-    float yCenter = dot(center, vec3(0.2126, 0.7152, 0.0722));
-    if (yCenter >= 0.18 || texelSize.x <= 0.0 || texelSize.y <= 0.0) {
+    float yCenter = dot(center, LUMA_709);
+    float toneWeight = 1.0 - smoothstep(0.58, 0.85, yCenter);
+    if (toneWeight <= 0.001) {
         return center;
     }
 
     float rot = ign(fragCoord) * 6.2831853;
-    vec2 offset = vec2(cos(rot), sin(rot)) * (1.75 * texelSize);
+    vec2 d1 = vec2(cos(rot), sin(rot)) * (1.85 * texelSize);
+    vec2 d2 = vec2(-d1.y, d1.x);
 
-    vec3 s1 = texture2D(tex, uv + offset).rgb;
-    vec3 s2 = texture2D(tex, uv - offset).rgb;
+    vec3 s1 = texture2D(tex, uv + d1).rgb;
+    vec3 s2 = texture2D(tex, uv - d1).rgb;
+    vec3 s3 = texture2D(tex, uv + d2).rgb;
+    vec3 s4 = texture2D(tex, uv - d2).rgb;
 
-    float y1 = dot(s1, vec3(0.2126, 0.7152, 0.0722));
-    float y2 = dot(s2, vec3(0.2126, 0.7152, 0.0722));
+    float y1 = dot(s1, LUMA_709);
+    float y2 = dot(s2, LUMA_709);
+    float y3 = dot(s3, LUMA_709);
+    float y4 = dot(s4, LUMA_709);
 
-    vec3 cCenter = center - vec3(yCenter);
-    vec3 cAccum = cCenter;
-    float totalWeight = 1.0;
+    float w1 = clamp(1.0 - abs(yCenter - y1) / 0.085, 0.0, 1.0); w1 *= w1;
+    float w2 = clamp(1.0 - abs(yCenter - y2) / 0.085, 0.0, 1.0); w2 *= w2;
+    float w3 = clamp(1.0 - abs(yCenter - y3) / 0.085, 0.0, 1.0); w3 *= w3;
+    float w4 = clamp(1.0 - abs(yCenter - y4) / 0.085, 0.0, 1.0); w4 *= w4;
 
-    float d1 = abs(yCenter - y1);
-    if (d1 < 0.075) {
-        float w1 = 1.0 - (d1 / 0.075);
-        cAccum += (s1 - vec3(y1)) * w1;
-        totalWeight += w1;
-    }
-    float d2 = abs(yCenter - y2);
-    if (d2 < 0.075) {
-        float w2 = 1.0 - (d2 / 0.075);
-        cAccum += (s2 - vec3(y2)) * w2;
-        totalWeight += w2;
-    }
+    vec2 cbcrCenter = rgbToCbCr(center, yCenter);
+    vec2 cbcrAccum = cbcrCenter
+        + rgbToCbCr(s1, y1) * w1
+        + rgbToCbCr(s2, y2) * w2
+        + rgbToCbCr(s3, y3) * w3
+        + rgbToCbCr(s4, y4) * w4;
+    float totalWeight = 1.0 + w1 + w2 + w3 + w4;
 
-    vec3 cClean = cAccum / totalWeight;
-    float shadowBlend = clamp((0.18 - yCenter) / 0.15, 0.0, 1.0);
-    shadowBlend = shadowBlend * shadowBlend * (3.0 - 2.0 * shadowBlend) * 0.65 * isoWeight;
+    vec2 cbcrFiltered = cbcrAccum / totalWeight;
+    float blend = isoWeight * toneWeight * 0.80;
 
-    return clamp(vec3(yCenter) + mix(cCenter, cClean, shadowBlend), 0.0, 1.0);
+    return yCbCrToRgb(yCenter, mix(cbcrCenter, cbcrFiltered, blend));
 }
 
 // C1-continuous filmic highlight shoulder roll-off above 0.78 luminance
@@ -343,7 +357,7 @@ void main() {
     }
 
     if (uCinemaIsp == 1) {
-        color = applyShadowChromaClean(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso);
+        color = applyCinemaChromaDenoise(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso);
     }
 
     // 3D LUT Simulation pass

@@ -1078,7 +1078,7 @@ class Camera2Controller(
         // 7. Tone Curves: High quality ISP tone-mapping across all modes for neutral white highlights
         builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
 
-        // 8. Static Hybrid Cinema ISP vs Raw/Clean vs Stock Processing
+        // 8. Hybrid Cinema ISP (RAW optical luma sharpness + GPU YCbCr chroma denoise) vs Raw/Clean vs Stock
         when (state.ispMode) {
             IspMode.CINEMA -> {
                 val edgeMode = when {
@@ -1089,11 +1089,11 @@ class Camera2Controller(
                 builder.set(CaptureRequest.EDGE_MODE, edgeMode)
 
                 val nrMode = when {
+                    spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
+                        CaptureRequest.NOISE_REDUCTION_MODE_OFF
                     spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
                         CaptureRequest.NOISE_REDUCTION_MODE_FAST
-                    spec.supportedNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
-                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                    else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                    else -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                 }
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
 
