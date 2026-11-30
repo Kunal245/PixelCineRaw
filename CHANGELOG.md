@@ -4,6 +4,18 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.6.0] — 2026-11-30
+
+### Cinema Color Science (`Skin-Tone Protection + Deep-Color Gamut Compression`) & Adaptive Shadow-Highlight Latitude (`HlgGlRenderer.kt`)
+- **Adaptive Shadow-Highlight Latitude (`0` Extra Texture Fetches):** In `ISP: CINEMA` mode, computes a smooth local luminance estimate (`yLocal`) from the already-sampled center + 4 diagonal taps in linear `Rec.2020` space before `applyHdrPhotographicHighlightRollOff`:
+  - Gently lifts deep mid-shadows (`yLin` between `0.015` and `0.18`) by up to `+12%` using a smooth logarithmic toe curve (`applyAdaptiveShadowHighlightLatitude`) that leaves the `0.000` black floor and `subFloorNeutral` completely untouched.
+  - Gently compresses bright backlit regions (`yLocal > 0.45`) before the `800 -> 1000 nit` highlight soft-knee so faces in front of bright windows or sunsets stay well-exposed while skies retain rich detail.
+- **Cinema Color Science (`applyCinemaColorScience`):** Operates in linear `Rec.2020` space prior to `PQ` / `HLG` / `PIXEL-LOG` OETF encoding:
+  - **Hue-Selective Skin-Tone Protection:** Detects warm flesh-tone hues (`atan(b - g, r - g)` in the natural human skin vector) and subtly stabilizes chroma saturation and hue against harsh LED/fluorescent shifts while preserving luminance.
+  - **Deep-Color Gamut Soft-Compression:** Applies a smooth `Rec.2020` gamut knee (`purity > 0.78`) on extreme saturated primaries (neon signs, red tail-lights, electric blue LEDs) so intense colors roll off smoothly into `10-bit Rec.2020` without clipping.
+
+---
+
 ## [v2.5.0] — 2026-11-30
 
 ### `150 Mbps` VBR HEVC Bitrate Headroom, Hardware OIS + Preview EIS Sync & Anti-Breathing Tap-to-Focus Lock (`HevcLogRecorder.kt`, `Camera2Controller.kt`, `Viewfinder.kt`, `CinemaState.kt`)
