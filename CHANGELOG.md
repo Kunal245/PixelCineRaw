@@ -4,6 +4,13 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.6.2] — 2026-12-01
+
+### Pitch-Black Sensor Floor (`yPost < 0.028`) & Full Shadow Color Restoration (`HlgGlRenderer.kt`)
+- **Lowered `subFloorNeutral` Ceiling to `0.028` (`applyCinemaIspPass`):** Narrowed `subFloorNeutral` from `smoothstep(0.035, 0.095, yPost)` down to `smoothstep(0.008, 0.028, yPost)`, restoring **100% natural color** to all real shadows (`yPost > 0.028`) while keeping pitch-black covered-lens dark current (`yPost < 0.025`) neutral and letting the 9-tap dual-ring + temporal `Cb/Cr` denoiser eliminate low-light RGB color speckles cleanly.
+
+---
+
 ## [v2.6.1] — 2026-12-01
 
 ### Wide Dual-Ring Edge-Aware `Cb/Cr` Chroma-Only Denoiser (`HlgGlRenderer.kt`)

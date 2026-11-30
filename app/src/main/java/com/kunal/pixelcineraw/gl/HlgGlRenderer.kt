@@ -436,7 +436,7 @@ vec3 yCbCrToRgb(float y, vec2 cbcr, int inputMode) {
 // Reference-grade Apple/Cinema ISP pass (8-tap dual-ring edge-aware Cb/Cr + 1-tap temporal):
 // 1. 8-tap dual-ring (+/-2.5 cardinal & +/-5.5 diagonal) edge-aware Cb/Cr denoiser (9 samples total) + temporal fusion
 // 2. 100% crisp grain-preserving optical luminance Y with subtle halo-free structural edge clarity
-// 3. Post-neighbor sub-floor dark-current neutralizer (< 0.095 only; zero desaturation above 0.095)
+// 3. Post-neighbor sub-floor dark-current neutralizer (< 0.028 only; full color preserved above 0.028)
 vec3 applyCinemaIspPass(
     samplerExternalOES tex,
     vec2 uv,
@@ -545,10 +545,10 @@ vec3 applyCinemaIspPass(
     vec3 rgb = yCbCrToRgb(yOut, cbcrOut, inputMode);
 
     // 3. Non-Crushing Sub-Floor Chroma Neutralizer (runs AFTER all sTexture & history sampling):
-    // Strictly below 0.095 so dim walls and skin (0.095..0.42) retain 100% of their true color.
+    // Restricted strictly to pitch-black sensor dark-current floor (< 0.028) so real shadows retain 100% natural color.
     float yPost = dot(rgb, lumaW);
     float isoFactor = smoothstep(0.30, 0.75, isoNorm);
-    float subFloorNeutral = (1.0 - smoothstep(0.035, 0.095, yPost)) * isoFactor;
+    float subFloorNeutral = (1.0 - smoothstep(0.008, 0.028, yPost)) * isoFactor;
     return mix(rgb, vec3(yPost), subFloorNeutral);
 }
 
