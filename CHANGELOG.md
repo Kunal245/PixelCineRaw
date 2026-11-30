@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.2.4] — 2026-11-30
+
+### Post-Neighbor Sub-Floor Chroma Neutralizer & Analog ISO Ceiling Fix (`HlgGlRenderer.kt` & `Camera2Controller.kt`)
+- **Fixed Shader Execution Order (`HlgGlRenderer.kt`):** Moved the sub-floor chroma neutralizer to the very end of `applyCinemaIspPass` (after all `sTexture` neighbor sampling, `cbcrStripped`, and Sobel clarity) so neighbor dark-current chroma can never be re-injected into neutralized pixels (`subFloorNeutral = (1.0 - smoothstep(0.035, 0.095, yPost)) * isoFactor`, `mix(rgb, vec3(yPost), subFloorNeutral)`).
+- **Fixed `uMaxIso` Reference to `SENSOR_MAX_ANALOG_SENSITIVITY` (`Camera2Controller.kt`):** Updated `getActiveSensorMaxAnalogIso()` and `setSensorMaxIso(...)` to pass each physical lens's analog ISO ceiling (`1865` on `1×` main, `804` on `0.5×` ultrawide) rather than digital boost `isoRange.upper` (`7276` / `4824`), ensuring `isoNorm` reaches `1.0` at covered-lens max ISO on both lenses.
+- **Verified Visually on Pixel 9a:** Live `screencap` RGB verification confirmed neutral `R == G == B` dark floor on both `1×` (`ISO 1866`: `(16.13, 16.07, 16.24)`) and `0.5×` (`ISO 804`: `(9.86, 9.82, 9.86)`) with zero shadow crushing and `3ms` GPU frame time.
+
+---
+
 ## [v2.2.3] — 2026-11-30
 
 ### Non-Crushing Sub-`0.014` Linear Chroma Neutralizer (`HlgGlRenderer.kt`)

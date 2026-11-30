@@ -295,7 +295,7 @@ vec3 yCbCrToRgb(float y, vec2 cbcr) {
 // 1. Wide 10.0-texel + inner 2.0-texel edge-aware bilateral Cb/Cr stripper (color-preserving, zero bleed)
 // 2. Edge-preserving flat-shadow luma denoise (|gradY| < threshold && y < 0.25) + crisp structural edge clarity
 // 3. Edge-preserving flat-shadow luma denoise (|gradY| < threshold && y < 0.25) + crisp structural edge clarity
-vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso, float frameSeed) {
+vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso, int maxIso, float frameSeed) {
     if (texelSize.x <= 0.0 || texelSize.y <= 0.0) {
         return center;
     }
@@ -438,7 +438,15 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
     }
 
     yOut = clamp(yOut, 0.0, 1.0);
-    return yCbCrToRgb(yOut, cbcrOut);
+    vec3 rgb = yCbCrToRgb(yOut, cbcrOut);
+
+    // Non-Crushing Sub-Floor Chroma Neutralizer (runs AFTER all sTexture neighbor sampling & Sobel clarity):
+    // Eliminates high-ISO sensor dark-current tint without reducing yPost brightness or washing out dim walls.
+    float yPost = dot(rgb, LUMA_709);
+    float isoNorm = float(iso) / max(float(maxIso), 800.0);
+    float isoFactor = smoothstep(0.30, 0.75, isoNorm);
+    float subFloorNeutral = (1.0 - smoothstep(0.035, 0.095, yPost)) * isoFactor;
+    return mix(rgb, vec3(yPost), subFloorNeutral);
 }
 
 // C1-continuous filmic highlight shoulder roll-off above 0.78 luminance
@@ -465,34 +473,16 @@ void main() {
     }
 
     if (uCinemaIsp == 1) {
-        color = applyCinemaIspPass(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso, uFrameSeed);
-    }
-
-    // Non-Crushing Sub-0.014 Linear Chroma Neutralizer (zero shadow crush, zero washout above yLin > 0.014)
-    vec3 balancedLinear = vec3(0.0);
-    bool hasLinearBalanced = false;
-    if (uCinemaIsp == 1) {
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
-        float isoNorm = float(uIso) / max(float(uMaxIso), 800.0);
-        float isoFactor = smoothstep(0.30, 0.75, isoNorm);
-        float subFloorNeutral = (1.0 - smoothstep(0.004, 0.014, yLin)) * isoFactor;
-        linearRgb = mix(linearRgb, vec3(yLin), subFloorNeutral);
-        balancedLinear = linearRgb;
-        color = pow(max(vec3(0.0), balancedLinear), vec3(1.0 / 2.2));
-        hasLinearBalanced = true;
+        color = applyCinemaIspPass(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso, uMaxIso, uFrameSeed);
     }
 
     // 3D LUT Simulation pass
     if (uLutPreset == 1) {
         color = applyRec709Pro(color);
-        hasLinearBalanced = false;
     } else if (uLutPreset == 2) {
         color = applyKodak2383(color);
-        hasLinearBalanced = false;
     } else if (uLutPreset == 3) {
         color = applyCinemaTeal(color);
-        hasLinearBalanced = false;
     }
 
     if (uFalseColor == 1) {
@@ -504,13 +494,12 @@ void main() {
         float lumaCheck = dot(color, vec3(0.2126, 0.7152, 0.0722));
         if (lumaCheck > 0.78) {
             color = applyFilmicHighlightRollOff(color);
-            hasLinearBalanced = false;
         }
     }
 
     if (uColorMode == 2) {
         // HLG / BT.2020 Mode: linearize -> +1.0 EV (2.0x) midtone recovery -> HLG OETF
-        vec3 linearRgb = hasLinearBalanced ? balancedLinear : pow(max(vec3(0.0), color), vec3(2.2));
+        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
         linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
@@ -521,7 +510,7 @@ void main() {
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
         // HDR10+ (SMPTE ST.2084 PQ): linearize -> +1.0 EV (2.0x) midtone recovery -> PQ OETF
-        vec3 linearRgb = hasLinearBalanced ? balancedLinear : pow(max(vec3(0.0), color), vec3(2.2));
+        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
         linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;

@@ -614,7 +614,7 @@ class Camera2Controller(
                 val activeRange = getActiveSensorIsoRange()
                 it.minSensorIso = activeRange.lower.toFloat()
                 it.maxSensorIso = minOf(_state.value.autoIsoCap.toFloat(), activeRange.upper.toFloat())
-                it.setSensorMaxIso(activeRange.upper)
+                it.setSensorMaxIso(getActiveSensorMaxAnalogIso())
                 it.setDeband(_state.value.isDebandEnabled)
                 val lutMode = when (_state.value.lutPreset) {
                     LutPreset.OFF -> 0
@@ -628,7 +628,7 @@ class Camera2Controller(
                 hlgGlRenderer = it
             }
             renderer.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
-            renderer.setSensorMaxIso(getActiveSensorIsoRange().upper)
+            renderer.setSensorMaxIso(getActiveSensorMaxAnalogIso())
 
             if (!renderer.isReady) {
                 renderer.initialize(
@@ -1179,12 +1179,12 @@ class Camera2Controller(
                 for (i in _probedSensors.indices) {
                     val probed = _probedSensors[i]
                     if (probed.cameraId == activePhysId) {
-                        activePhysMaxIso = probed.isoRange.upper
+                        activePhysMaxIso = if (probed.maxAnalogSensitivity > 0) probed.maxAnalogSensitivity else probed.isoRange.upper
                         break
                     }
                 }
             }
-            hlgGlRenderer?.setSensorMaxIso(activePhysMaxIso ?: getActiveSensorIsoRange().upper)
+            hlgGlRenderer?.setSensorMaxIso(activePhysMaxIso ?: getActiveSensorMaxAnalogIso())
 
             // If transitioning between physical lenses, first captured frame marks completion
             if (_state.value.isTransitioningLens) {
@@ -1279,7 +1279,7 @@ class Camera2Controller(
             }
             pendingZoomRatio.set(targetZoom)
             val isoRange = getActiveSensorIsoRange()
-            hlgGlRenderer?.setSensorMaxIso(isoRange.upper)
+            hlgGlRenderer?.setSensorMaxIso(getActiveSensorMaxAnalogIso())
             if (_state.value.iso !in isoRange.lower..isoRange.upper) {
                 val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
                 _state.update { it.copy(iso = clamped) }
@@ -1334,7 +1334,7 @@ class Camera2Controller(
         pendingZoomRatio.set(clampedZoom)
 
         val isoRange = getActiveSensorIsoRange()
-        hlgGlRenderer?.setSensorMaxIso(isoRange.upper)
+        hlgGlRenderer?.setSensorMaxIso(getActiveSensorMaxAnalogIso())
         if (_state.value.iso !in isoRange.lower..isoRange.upper) {
             val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
             _state.update { it.copy(iso = clamped) }
@@ -1391,7 +1391,7 @@ class Camera2Controller(
         pendingZoomRatio.set(clampedZoom)
 
         val isoRange = getActiveSensorIsoRange()
-        hlgGlRenderer?.setSensorMaxIso(isoRange.upper)
+        hlgGlRenderer?.setSensorMaxIso(getActiveSensorMaxAnalogIso())
         if (_state.value.iso !in isoRange.lower..isoRange.upper) {
             val clamped = _state.value.iso.coerceIn(isoRange.lower, isoRange.upper)
             _state.update { it.copy(iso = clamped) }
@@ -1747,6 +1747,27 @@ class Camera2Controller(
             }
         }
         return currentSpec.isoRange
+    }
+
+    /**
+     * Returns the active physical sensor's analog ISO ceiling (SENSOR_MAX_ANALOG_SENSITIVITY)
+     * where hardware AE saturates in low light (e.g. 1865 on 1x main, 804 on 0.5x ultrawide).
+     */
+    fun getActiveSensorMaxAnalogIso(): Int {
+        val stateVal = _state.value
+        val currentSpec = stateVal.currentSensorSpec ?: return 1600
+        if (currentSpec.isLogicalMultiCamera) {
+            val isUltrawide = stateVal.selectedLens == LensSelection.ULTRAWIDE || stateVal.zoomRatio < 1.0f
+            val physSpec = if (isUltrawide) {
+                _probedSensors.find { it.isUltraWide }
+            } else {
+                _probedSensors.find { it.isMainWide }
+            }
+            if (physSpec != null && physSpec.maxAnalogSensitivity > 0) {
+                return physSpec.maxAnalogSensitivity
+            }
+        }
+        return if (currentSpec.maxAnalogSensitivity > 0) currentSpec.maxAnalogSensitivity else currentSpec.isoRange.upper
     }
 
     /**
@@ -2525,7 +2546,7 @@ class Camera2Controller(
 
         hlgGlRenderer?.setCameraOrientation(targetIsFront, targetSpec.sensorOrientation)
         hlgGlRenderer?.setTargetFps(safeFps)
-        hlgGlRenderer?.setSensorMaxIso(targetSpec.isoRange.upper)
+        hlgGlRenderer?.setSensorMaxIso(if (targetSpec.maxAnalogSensitivity > 0) targetSpec.maxAnalogSensitivity else targetSpec.isoRange.upper)
         openCamera(targetSpec.cameraId)
     }
 
