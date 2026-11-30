@@ -19,18 +19,25 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val releaseKeystore = file("release.jks")
     signingConfigs {
-        create("release") {
-            storeFile = file("release.jks")
-            storePassword = "pixelcinerawrelease"
-            keyAlias = "pixelcineraw"
-            keyPassword = "pixelcinerawrelease"
+        if (releaseKeystore.exists()) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = "pixelcinerawrelease"
+                keyAlias = "pixelcineraw"
+                keyPassword = "pixelcinerawrelease"
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (releaseKeystore.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true

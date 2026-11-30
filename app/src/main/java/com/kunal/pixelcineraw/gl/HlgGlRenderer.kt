@@ -821,9 +821,17 @@ void main() {
 
     fun getCameraInputSurface(): Surface? = inputSurface
 
+    private fun targetColorspaceForProfile(profile: ColorProfile): Int {
+        return when (profile) {
+            ColorProfile.HLG_10BIT -> if (supportsColorspace && supportsHlgColorspace) EGL_GL_COLORSPACE_BT2020_HLG_EXT else 0
+            ColorProfile.HDR10_PLUS -> if (supportsColorspace && supportsPqColorspace) EGL_GL_COLORSPACE_BT2020_PQ_EXT else 0
+            else -> 0 // Standard default EGL attributes (EGL_NONE) for 1:1 WYSIWYG SDR (REC.709 & PIXEL-LOG)
+        }
+    }
+
     /**
      * Updates the active color mode (0 = REC.709, 1 = PIXEL-LOG, 2 = HLG, 3 = HDR10+) instantly
-     * in the fragment shader and seamlessly transitions EGL window surface between SDR and HDR!
+     * in the fragment shader and seamlessly transitions EGL window surface colorspaces!
      */
     fun setColorMode(profile: ColorProfile) {
         activeColorProfile = profile
@@ -837,10 +845,16 @@ void main() {
         val handler = glHandler ?: return
         handler.post {
             val targetIsHdr = profile == ColorProfile.HLG_10BIT || profile == ColorProfile.HDR10_PLUS
+            val targetColorspace = targetColorspaceForProfile(profile)
 
-            // Recreate preview EGL surface ONLY when crossing SDR <-> HDR boundary (8-bit vs 10-bit/colorspace);
-            // toggling REC709 <-> PIXEL-LOG or HLG10 <-> HDR10+ updates uColorMode instantaneously with zero black flash.
-            if (previewEglSurface == null || previewEglSurface == EGL14.EGL_NO_SURFACE || isCurrentPreviewHdr != targetIsHdr) {
+            // Recreate preview EGL surface whenever crossing SDR <-> HDR OR when EGL_GL_COLORSPACE_KHR
+            // changes (e.g., HLG10 <-> HDR10+ BT2020_HLG <-> BT2020_PQ).
+            // Toggling REC.709 <-> PIXEL-LOG keeps EGL_NONE (0) and switches instantaneously with zero teardown.
+            if (previewEglSurface == null ||
+                previewEglSurface == EGL14.EGL_NO_SURFACE ||
+                isCurrentPreviewHdr != targetIsHdr ||
+                currentEglColorspace != targetColorspace
+            ) {
                 val surf = currentSurface
                 if (surf != null && surf.isValid) {
                     destroyPreviewSurface()
@@ -848,7 +862,7 @@ void main() {
                     if (eglSurf != EGL14.EGL_NO_SURFACE) {
                         previewEglSurface = eglSurf
                         EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)
-                        Log.i(TAG, "Recreated preview EGL surface for SDR/HDR boundary transition -> $profile (colorspace=0x${Integer.toHexString(currentEglColorspace)}, HDR=$isCurrentPreviewHdr)")
+                        Log.i(TAG, "Recreated preview EGL surface for colorspace transition -> $profile (colorspace=0x${Integer.toHexString(currentEglColorspace)}, HDR=$isCurrentPreviewHdr)")
                     }
                 }
             } else {
@@ -1140,7 +1154,13 @@ void main() {
         handler.post {
             try {
                 val targetIsHdr = activeColorProfile == ColorProfile.HLG_10BIT || activeColorProfile == ColorProfile.HDR10_PLUS
-                if (currentSurface == surface && previewEglSurface != null && previewEglSurface != EGL14.EGL_NO_SURFACE && isCurrentPreviewHdr == targetIsHdr) {
+                val targetColorspace = targetColorspaceForProfile(activeColorProfile)
+                if (currentSurface == surface &&
+                    previewEglSurface != null &&
+                    previewEglSurface != EGL14.EGL_NO_SURFACE &&
+                    isCurrentPreviewHdr == targetIsHdr &&
+                    currentEglColorspace == targetColorspace
+                ) {
                     return@post
                 }
                 destroyPreviewSurface()
@@ -1212,11 +1232,7 @@ void main() {
         }
 
         val isHdr = profile == ColorProfile.HLG_10BIT || profile == ColorProfile.HDR10_PLUS
-        val targetColorspace = when (profile) {
-            ColorProfile.HLG_10BIT -> if (supportsColorspace && supportsHlgColorspace) EGL_GL_COLORSPACE_BT2020_HLG_EXT else 0
-            ColorProfile.HDR10_PLUS -> if (supportsColorspace && supportsPqColorspace) EGL_GL_COLORSPACE_BT2020_PQ_EXT else 0
-            else -> 0 // Standard default EGL attributes (EGL_NONE) for 1:1 WYSIWYG SDR (REC.709 & PIXEL-LOG)
-        }
+        val targetColorspace = targetColorspaceForProfile(profile)
 
         val targetConfig = if (isHdr) (eglConfig10Bit ?: config) else (eglConfig8Bit ?: config)
 

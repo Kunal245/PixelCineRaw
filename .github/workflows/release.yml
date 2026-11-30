@@ -29,8 +29,8 @@ jobs:
       - name: Grant Execute Permission to Gradle Wrapper
         run: chmod +x gradlew
 
-      - name: Assemble Debug APK
-        run: ./gradlew assembleDebug
+      - name: Assemble Release APK
+        run: ./gradlew assembleRelease
 
       - name: Generate Build Metadata, Checksum & Release Notes
         id: prep
@@ -38,15 +38,18 @@ jobs:
           TAG_NAME="${{ github.ref_name }}"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
-          APK_DEST="PixelCineRaw-${TAG_NAME}.apk"
-          SHA_DEST="${APK_DEST}.sha256"
 
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$APK_SRC" ]; then
-            echo "Error: $APK_SRC not found!"
+            APK_SRC="app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          if [ ! -f "$APK_SRC" ]; then
+            echo "Error: Release APK not found in app/build/outputs/apk/release/!"
             exit 1
           fi
 
+          APK_DEST="PixelCineRaw-${TAG_NAME}.apk"
+          SHA_DEST="${APK_DEST}.sha256"
           cp "$APK_SRC" "$APK_DEST"
 
           # Calculate SHA-256 Checksum
@@ -65,74 +68,94 @@ jobs:
           fi
           echo "is_prerelease=$IS_PRERELEASE" >> $GITHUB_OUTPUT
 
-          # Extract Tag Annotation / Highlights
-          TAG_MSG="$(git tag -l --format='%(contents)' "$TAG_NAME" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-          if [ -z "$TAG_MSG" ]; then
-            TAG_MSG="PixelCineRaw release ${TAG_NAME}"
+          # Extract matching section from CHANGELOG.md (falls back to tag message)
+          TAG_CHANGELOG=""
+          if [ -f "CHANGELOG.md" ]; then
+            TAG_CHANGELOG="$(awk -v tag="$TAG_NAME" '
+              $0 ~ "^## \\[" tag "\\]" { capture=1; next }
+              capture && /^## \[/ { exit }
+              capture { print }
+            ' CHANGELOG.md | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
           fi
 
-          # Extract Previous Tag for Changelog
+          if [ -z "$TAG_CHANGELOG" ]; then
+            TAG_CHANGELOG="$(git tag -l --format='%(contents)' "$TAG_NAME" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          fi
+          if [ -z "$TAG_CHANGELOG" ]; then
+            TAG_CHANGELOG="PixelCineRaw release ${TAG_NAME}"
+          fi
+
+          # Extract Previous Tag for Git Commit Log
           PREV_TAG="$(git describe --tags --abbrev=0 "${TAG_NAME}^" 2>/dev/null || true)"
           if [ -n "$PREV_TAG" ]; then
-            CHANGELOG="$(git log "${PREV_TAG}..${TAG_NAME}" --oneline --no-merges)"
-            CHANGELOG_HEADER="Commits since \`${PREV_TAG}\`:"
+            COMMIT_LOG="$(git log "${PREV_TAG}..${TAG_NAME}" --oneline --no-merges)"
+            COMMIT_HEADER="Commits since \`${PREV_TAG}\`:"
           else
-            CHANGELOG="$(git log -n 15 --oneline --no-merges)"
-            CHANGELOG_HEADER="Recent commits:"
+            COMMIT_LOG="$(git log -n 15 --oneline --no-merges)"
+            COMMIT_HEADER="Recent commits:"
           fi
 
-          # Write release_notes.md without YAML indentation
-          cat <<EOF | sed 's/^          //' > release_notes.md
-          # 🎬 PixelCineRaw \`${TAG_NAME}\`
-
-          > ${TAG_MSG}
-
-          ---
-
-          ### 📊 Build Specifications
-
-          | Specification | Value |
-          | :--- | :--- |
-          | **Release Tag** | \`${TAG_NAME}\` |
-          | **Commit SHA** | [\`${SHORT_SHA}\`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |
-          | **Build Timestamp** | \`${BUILD_DATE}\` |
-          | **APK Binary** | \`${APK_DEST}\` |
-          | **File Size** | **${APK_SIZE_MB} MB** (${APK_SIZE_BYTES} bytes) |
-          | **SHA-256 Checksum** | \`${SHA256}\` |
-          | **Android Compatibility** | Android 15+ (\`minSdk 35\`, \`targetSdk 37\`, \`compileSdk 37\`) |
-          | **Target Architecture** | Universal / \`arm64-v8a\` |
-          | **Hardware Target** | Google Pixel (Tensor G4 / Pixel 9a) & Camera2 Manual Sensor |
-          | **Software License** | [GNU General Public License v3.0 (GPLv3)](https://www.gnu.org/licenses/gpl-3.0) |
-
-          ---
-
-          ### 📦 Installation & Verification
-
-          1. **Direct Download:** Download \`${APK_DEST}\` attached below to your Android device.
-          2. **Verify Checksum (Optional):**
-             \`\`\`bash
-             # Linux / macOS
-             sha256sum ${APK_DEST}
-
-             # Windows PowerShell
-             Get-FileHash ${APK_DEST} -Algorithm SHA256
-             \`\`\`
-             Verify the output matches:
-             \`${SHA256}\`
-          3. **Install via ADB:**
-             \`\`\`bash
-             adb install -r ${APK_DEST}
-             \`\`\`
-             *(Or open the APK on your device and grant "Install unknown apps" permission).*
-
-          ---
-
-          ### 📝 Commit Changelog
-          ${CHANGELOG_HEADER}
-          \`\`\`
-          ${CHANGELOG}
-          \`\`\`
-          EOF
+          # Write structured Release Notes / Changelog directly for the GitHub Release body
+          {
+            echo "# 🎬 PixelCineRaw \`${TAG_NAME}\`"
+            echo ""
+            echo "## 📝 Release Notes & Changelog"
+            echo ""
+            echo "${TAG_CHANGELOG}"
+            echo ""
+            echo "---"
+            echo ""
+            echo "## 🚀 Release Highlights"
+            echo ""
+            echo "- **v2.0.3 — HDR10+ ↔ HLG10 Colorspace Parity & Brand Overhaul:** Fixed direct \`HLG10 <-> HDR10+\` EGL window colorspace switching (\`EGL_GL_COLORSPACE_BT2020_HLG_EXT\` ↔ \`PQ_EXT\`), added custom adaptive cinema lens icon, live Pixel 9a showcase screenshots, and automated release notes."
+            echo "- **v2.0.2 — Front Camera & Optics Precision:** Fixed \`270°\` front-camera orientation & natural mirroring, filtered dynamic lens zoom pills/bounds per active sensor, and added smooth inertial EV scrubber."
+            echo "- **v2.0.0–v2.0.1 — Leica / Kino Edge-to-Edge UI Redesign:** Full-bleed \`enableEdgeToEdge()\` viewfinder, Dynamic Island telemetry capsule, 3-tier one-handed cinema deck, aspect-accurate framing (\`16:9\`, \`4:3 Open Gate\`, \`2.00:1\`, \`1:1\`, \`3:2\`), and one-tap Torch."
+            echo "- **v1.4.2–v1.4.3 — 4K 60fps Thermal & Zero-Alloc Engine:** Aligned \`MediaCodec\` to native landscape stride (\`3840×2160\`) with \`MediaMuxer.setOrientationHint\`, added single-pass \`GL_RGB10_A2\` FBO, ADPF \`PerformanceHintManager\`, \`60Hz\` OLED pacing, and zero-alloc muxer ring pools."
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 📊 Build Specifications"
+            echo ""
+            echo "| Specification | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Release Tag** | \`${TAG_NAME}\` |"
+            echo "| **Commit SHA** | [\`${SHORT_SHA}\`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |"
+            echo "| **Build Timestamp** | \`${BUILD_DATE}\` |"
+            echo "| **APK Binary** | \`${APK_DEST}\` |"
+            echo "| **File Size** | **${APK_SIZE_MB} MB** (${APK_SIZE_BYTES} bytes) |"
+            echo "| **SHA-256 Checksum** | \`${SHA256}\` |"
+            echo "| **Android Compatibility** | Android 15+ (\`minSdk 35\`, \`targetSdk 37\`, \`compileSdk 37\`) |"
+            echo "| **Target Architecture** | Universal / \`arm64-v8a\` |"
+            echo "| **Hardware Target** | Google Pixel (Tensor G4 / Pixel 9a) & Camera2 Manual Sensor |"
+            echo "| **Software License** | [GNU General Public License v3.0 (GPLv3)](https://www.gnu.org/licenses/gpl-3.0) |"
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 📦 Installation & Verification"
+            echo ""
+            echo "1. **Direct Download:** Download \`${APK_DEST}\` attached below to your Android device."
+            echo "2. **Verify Checksum (Optional):**"
+            echo "   \`\`\`bash"
+            echo "   # Linux / macOS"
+            echo "   sha256sum ${APK_DEST}"
+            echo ""
+            echo "   # Windows PowerShell"
+            echo "   Get-FileHash ${APK_DEST} -Algorithm SHA256"
+            echo "   \`\`\`"
+            echo "   Verify the output matches: \`${SHA256}\`"
+            echo "3. **Install via ADB:**"
+            echo "   \`\`\`bash"
+            echo "   adb install -r ${APK_DEST}"
+            echo "   \`\`\`"
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 🔍 Commit Log"
+            echo "${COMMIT_HEADER}"
+            echo "\`\`\`"
+            echo "${COMMIT_LOG}"
+            echo "\`\`\`"
+          } > release_notes.md
 
       - name: Publish Automated GitHub Release
         uses: softprops/action-gh-release@v2

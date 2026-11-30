@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to **PixelCineRaw** are documented in this file.
+
+---
+
+## [v2.0.3] — 2026-11-30
+
+### Color & Rendering Fixes
+- **HDR10+ ↔ HLG10 EGL Colorspace Fix (`HlgGlRenderer.kt`):** Recreate `previewEglSurface` whenever the required `EGL_GL_COLORSPACE_KHR` attribute changes—handling both SDR ↔ HDR transitions **and** direct `HLG10` (`EGL_GL_COLORSPACE_BT2020_HLG_EXT`) ↔ `HDR10+` (`EGL_GL_COLORSPACE_BT2020_PQ_EXT`) switches so Actua OLED preview colorimetry matches instantaneously, while keeping `REC.709 ↔ PIXEL-LOG` instant with zero surface teardown.
+
+### Branding, Showcase & Release Automation
+- **Custom Adaptive Cinema Lens Icon:** Added vector foreground, anodized obsidian background, Material You monochrome silhouette, and `mipmap-anydpi-v26` adaptive icon layers with `#FF2D3B` tally dot inside the `66dp` safe zone.
+- **Showcase README & Live Pixel 9a Captures:** Added live viewfinder, Format & Color Pipeline sheet, and vernier wheel screenshots to `docs/screenshots/` and upgraded `README.md`.
+- **Automated GitHub Release Changelog & CI Fallback:** Updated `.github/workflows/release.yml` to build R8 release APKs (with `debug` keystore fallback in `app/build.gradle.kts` when `app/release.jks` is absent on CI) and populate structured release notes directly in the GitHub Release body.
+
+---
+
+## [v2.0.2] — 2026-11-28
+
+### Camera, Optics & UX Improvements
+- **Front Camera (`270°`) Orientation & Mirroring:** Fixed front-facing camera preview so the live viewfinder stays upright and naturally mirrored across Portrait and Landscape rotations while recorded video remains upright and un-mirrored.
+- **Dynamic Lens Zoom Bounds & Pills (`ZoomWheel.kt`):** Filtered optical quick-zoom pills (`0.5×`, `1×`, `2×`, `5×`) and ruler bounds to match the active rear/front sensor capabilities.
+- **Inertial EV Scrubber & Ruler Clipping Fixes (`RotaryDial.kt`):** Added smooth inertial EV scrubber dial and fixed corner clipping on zoom/dial rulers.
+
+---
+
+## [v2.0.0 – v2.0.1] — 2026-11-28
+
+### Leica / Kino Edge-to-Edge UI Redesign
+- **Full-Bleed Edge-to-Edge Viewfinder (`MainActivity.kt`, `CinemaScreen.kt`):** Enabled `enableEdgeToEdge()` with a clean, unobstructed live viewfinder behind transparent system bars.
+- **Dynamic Island Telemetry Capsule (`TopStatusBar.kt`):** Replaced cluttered multi-edge rails with a single centered telemetry capsule and expandable `FORMAT & COLOR PIPELINE` sheet (`4K`/`2.5K`/`1080p`, aspect ratios, FPS, color spaces, codec/ISP controls).
+- **3-Tier One-Handed Cinema Deck (`BottomControlBar.kt`):** Introduced Leica/Kino-inspired zoom strip, 6-pill parameter bar, and shutter/lock/torch/flip row.
+- **Aspect-Accurate Framing (`v2.0.1`):** Fitted `AutoFitSurfaceView` accurately to `16:9`, `4:3 Open Gate`, `2.00:1`, `1:1`, and `3:2` with subtle frame boundary hairlines and one-tap Torch toggle.
+
+---
+
+## [v1.5.0] — 2026-11-28
+
+### Lightweight Cinema Theme & Zero-Jank Animations
+- **Matte Obsidian & Tungsten Amber Design System (`Color.kt`, `Type.kt`, `Theme.kt`):** Introduced `#0B0C0E` obsidian surfaces, `#F5A623` active tungsten accents, `#FF2D3B` tally crimson, and tabular numerals (`tnum`).
+- **GraphicsLayer-Only Animations:** Moved shutter morph, pill transitions, and focus reticle animations strictly into `Modifier.graphicsLayer` / `drawBehind` to keep UI jank `≤ 0.5%`.
+
+---
+
+## [v1.4.2 – v1.4.3] — 2026-11-26 – 2026-11-27
+
+### 4K 60fps Encoder Alignment, Thermal Efficiency & Audio Sync
+- **Native Landscape Encoder Stride (`v1.4.2`):** Configured `c2.exynos.hevc.encoder` (`MediaCodec`), `encoderSurface`, and GL encoder viewport in native landscape sensor dimensions (`3840×2160`) with `MediaMuxer.setOrientationHint` to eliminate `18–26ms` portrait stride stalls at 4K 60fps.
+- **Single-Pass `GL_RGB10_A2` FBO:** Rendered color science once into a 10-bit FBO and blitted to both preview and encoder surfaces.
+- **ADPF Thermal Efficiency & OLED Pacing (`v1.4.3`):** Matched encoder `KEY_OPERATING_RATE` to `targetFps`, locked `Surface.setFrameRate` to `targetFps` during recording, tapered HDR EDR (`4.0× → 2.0×`), and integrated ADPF `PerformanceHintManager`.
+- **Zero-Alloc Muxer Pool & Monotonic A/V Sync:** Pre-allocated muxer `ByteBuffer` ring pool, quantized monotonic video PTS, and monotonic audio synchronization.
