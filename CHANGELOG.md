@@ -4,6 +4,19 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.4.0] — 2026-11-30
+
+### End-to-End 10-Bit Camera2 `DynamicRangeProfile` & CTA-861.3 HDR Mastering Metadata (`Camera2Controller.kt`, `CameraSpecs.kt`, `HlgGlRenderer.kt`, `HevcLogRecorder.kt`)
+- **True 10-Bit Camera2 Sensor Capture & Graceful Fallback (`CameraSpecs.kt`, `Camera2Controller.kt`):**
+  - Audited `REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT` and `REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES` per physical/logical sensor in `probeSensors()`.
+  - Configured preview `OutputConfiguration.setDynamicRangeProfile(...)` (`HDR10_PLUS` -> `HDR10` -> `HLG10` -> `STANDARD`) when `HDR10+` or `HLG10` is active, with automatic `onConfigureFailed` session retry fallback to `STANDARD`, automatic reconfiguration on `setColorProfile(...)` when the target profile changes, and `-1.0 EV` SDR headroom bias automatically bypassed when true 10-bit hardware capture is active.
+- **Native 10-Bit `BT.2020 PQ / HLG` Input Decoding (`HlgGlRenderer.kt`):**
+  - Added `uInputRangeMode` (`0 = STANDARD Rec.709`, `1 = BT.2020 HLG10`, `2 = BT.2020 PQ`) driven by `Camera2Controller` and live `SurfaceTexture.getDataSpace()` inspection (`TRANSFER_ST2084` / `TRANSFER_HLG` / `STANDARD_BT2020`), applying exact inverse ST.2084 PQ / BT.2100 HLG decoding in both the half-res chroma history pass and main color pass without double-gamma (`pow(2.2)`) or double `REC709_TO_REC2020` conversion.
+- **CTA-861.3 HDR10+ Mastering Display Metadata (`HevcLogRecorder.kt`):**
+  - Attached standard 25-byte Little-Endian CTA-861.3 `MediaFormat.KEY_HDR_STATIC_INFO` (`Rec.2020` primaries `R(0.708, 0.292)`, `G(0.170, 0.797)`, `B(0.131, 0.046)`, `D65(0.3127, 0.3290)`, `1000 cd/m²` max / `0.0001 cd/m²` min mastering luminance, `MaxCLL = 1000`, `MaxFALL = 400`) on `HDR10+` and `HLG10` recordings with muxer `onOutputFormatChanged` fallback preservation.
+
+---
+
 ## [v2.3.0] — 2026-11-30
 
 ### Reference-Grade HDR10+ Image Quality, Motion-Aligned Temporal Chroma Denoiser & Highlight Roll-Off (`HlgGlRenderer.kt`, `HevcLogRecorder.kt`, `Camera2Controller.kt`)

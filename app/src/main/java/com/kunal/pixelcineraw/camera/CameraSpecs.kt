@@ -24,6 +24,8 @@ data class CameraSensorSpec(
     val isRawCapable: Boolean,
     val is10BitDynamicRangeSupported: Boolean,
     val isHlg10Supported: Boolean = false,
+    val isHdr10PlusSupported: Boolean = false,
+    val supportedDynamicRangeProfiles: Set<Long> = emptySet(),
     val supportsOis: Boolean,
     val supportsEis: Boolean,
     val supportsPreviewStabilization: Boolean = false,

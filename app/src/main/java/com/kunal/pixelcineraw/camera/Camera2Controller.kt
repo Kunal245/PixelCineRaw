@@ -83,6 +83,8 @@ class Camera2Controller(
 
     // HLG Fallback & OpenGL ES BT.2020 Render Pipeline (Lazily instantiated for HLG10)
     private var hardwareHlgFallback = false
+    @Volatile
+    private var activeSessionDynamicRangeProfile: Long = DynamicRangeProfiles.STANDARD
     private var hlgGlRenderer: HlgGlRenderer? = null
     var onFirstEncoderFrame: ((Long) -> Unit)? = null
         set(value) {
@@ -270,8 +272,15 @@ class Camera2Controller(
 
                 // Check for 10-bit dynamic range profile (Android 13+)
                 val dynamicRangeProfiles = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
-                val supports10Bit = dynamicRangeProfiles != null
-                val supportsHlg10 = dynamicRangeProfiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+                val drProfilesSet = dynamicRangeProfiles?.supportedProfiles ?: emptySet()
+                val hasTenBitCapability = capabilities.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT)
+                val supports10Bit = hasTenBitCapability && drProfilesSet.any { it != DynamicRangeProfiles.STANDARD }
+                val supportsHlg10 = supports10Bit && drProfilesSet.contains(DynamicRangeProfiles.HLG10)
+                val supportsHdr10Plus = supports10Bit && (
+                    drProfilesSet.contains(DynamicRangeProfiles.HDR10_PLUS) ||
+                    drProfilesSet.contains(DynamicRangeProfiles.HDR10)
+                )
+                Log.i(TAG, "Probed sensor $id (facing=$facing): 10bitCap=$hasTenBitCapability, drProfiles=$drProfilesSet")
 
                 // Detect ultrawide vs main wide by focal length (Pixel 9a ultrawide is ~2.2mm, main is ~6.8mm)
                 val minFocal = focalLengths.minOrNull() ?: 5.0f
@@ -302,6 +311,8 @@ class Camera2Controller(
                     isRawCapable = isRaw,
                     is10BitDynamicRangeSupported = supports10Bit,
                     isHlg10Supported = supportsHlg10,
+                    isHdr10PlusSupported = supportsHdr10Plus,
+                    supportedDynamicRangeProfiles = drProfilesSet,
                     supportsOis = supportsOis,
                     supportsEis = supportsEis,
                     supportsPreviewStabilization = supportsPreviewStab,
@@ -502,6 +513,7 @@ class Camera2Controller(
             Log.w(TAG, "Error closing capture session", e)
         } finally {
             captureSession = null
+            activeSessionDynamicRangeProfile = DynamicRangeProfiles.STANDARD
         }
 
         try {
@@ -558,37 +570,54 @@ class Camera2Controller(
     val optimalPreviewSize: Size
         get() = optimalStreamSize
 
+    private fun dynamicRangeProfileName(profile: Long): String = when (profile) {
+        DynamicRangeProfiles.STANDARD -> "STANDARD"
+        DynamicRangeProfiles.HLG10 -> "HLG10"
+        DynamicRangeProfiles.HDR10 -> "HDR10"
+        DynamicRangeProfiles.HDR10_PLUS -> "HDR10_PLUS"
+        else -> "0x${java.lang.Long.toHexString(profile)}"
+    }
+
+    private fun resolveTargetDynamicRangeProfile(
+        spec: CameraSensorSpec,
+        colorProfile: ColorProfile,
+        forceStandardFallback: Boolean = false
+    ): Long {
+        if (forceStandardFallback || hardwareHlgFallback || _state.value.recordingFormat == RecordingFormat.RAW_DNG) {
+            return DynamicRangeProfiles.STANDARD
+        }
+        val supported = spec.supportedDynamicRangeProfiles
+        if (!spec.is10BitDynamicRangeSupported || supported.isEmpty()) {
+            return DynamicRangeProfiles.STANDARD
+        }
+        return when (colorProfile) {
+            ColorProfile.HDR10_PLUS -> when {
+                supported.contains(DynamicRangeProfiles.HDR10_PLUS) -> DynamicRangeProfiles.HDR10_PLUS
+                supported.contains(DynamicRangeProfiles.HDR10) -> DynamicRangeProfiles.HDR10
+                supported.contains(DynamicRangeProfiles.HLG10) -> DynamicRangeProfiles.HLG10
+                else -> DynamicRangeProfiles.STANDARD
+            }
+            ColorProfile.HLG_10BIT -> when {
+                supported.contains(DynamicRangeProfiles.HLG10) -> DynamicRangeProfiles.HLG10
+                supported.contains(DynamicRangeProfiles.HDR10_PLUS) -> DynamicRangeProfiles.HDR10_PLUS
+                supported.contains(DynamicRangeProfiles.HDR10) -> DynamicRangeProfiles.HDR10
+                else -> DynamicRangeProfiles.STANDARD
+            }
+            else -> DynamicRangeProfiles.STANDARD
+        }
+    }
+
     /**
      * Creates a deterministic Camera2 CaptureSession supporting:
-     * 1. Viewfinder preview Surface (10-bit HLG or SDR)
+     * 1. Viewfinder preview Surface (10-bit HDR10+/HLG10 when supported, or SDR STANDARD fallback)
      * 2. Video recording Surface (when active)
-     * 3. Automatic onConfigureFailed fallback to 64-point BT.2100 HLG curve
+     * 3. Automatic onConfigureFailed fallback to DynamicRangeProfiles.STANDARD + 10-bit GL curve
      */
-    fun startCaptureSession(onConfigured: () -> Unit = {}) {
+    fun startCaptureSession(forceStandardFallback: Boolean = false, onConfigured: () -> Unit = {}) {
         val device = cameraDevice ?: return
         val surface = previewSurface ?: return
         val handler = cameraHandler ?: return
         val spec = _state.value.currentSensorSpec ?: return
-
-        // If HLG10 HDR is selected and current camera does not support HLG10,
-        // automatically switch to physical camera "0" before configuring session
-        if (_state.value.colorProfile == ColorProfile.HLG_10BIT && !spec.isHlg10Supported) {
-            val hlgSpec = _probedSensors.find { it.cameraId == "0" && it.isHlg10Supported }
-                ?: _probedSensors.find { it.isHlg10Supported && it.isMainWide }
-                ?: _probedSensors.find { it.isHlg10Supported }
-            if (hlgSpec != null && hlgSpec.cameraId != cameraDevice?.id) {
-                Log.d(TAG, "Switching to physical camera ${hlgSpec.cameraId} for HLG10 HDR support")
-                _state.update {
-                    it.copy(
-                        currentSensorSpec = hlgSpec,
-                        selectedLens = LensSelection.WIDE_1X,
-                        zoomRatio = 1.0f
-                    )
-                }
-                openCamera(hlgSpec.cameraId)
-                return
-            }
-        }
 
         try {
             // Properly close existing capture session before reconfiguring
@@ -603,6 +632,12 @@ class Camera2Controller(
 
             val streamSize = optimalStreamSize
             val vRes = _state.value.videoResolution
+            val selectedDrProfile = resolveTargetDynamicRangeProfile(
+                spec = spec,
+                colorProfile = _state.value.colorProfile,
+                forceStandardFallback = forceStandardFallback
+            )
+
             val renderer = hlgGlRenderer ?: HlgGlRenderer(context).also {
                 it.onFirstEncoderFrame = onFirstEncoderFrame
                 it.setTargetFps(_state.value.targetFps)
@@ -629,6 +664,7 @@ class Camera2Controller(
             }
             renderer.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
             renderer.setSensorMaxIso(getActiveSensorMaxAnalogIso())
+            renderer.setInputDynamicRangeProfile(selectedDrProfile)
 
             if (!renderer.isReady) {
                 renderer.initialize(
@@ -639,7 +675,7 @@ class Camera2Controller(
                     streamHeight = streamSize.height
                 ) {
                     cameraHandler?.post {
-                        startCaptureSession(onConfigured)
+                        startCaptureSession(forceStandardFallback = forceStandardFallback, onConfigured = onConfigured)
                     }
                 }
                 return
@@ -668,9 +704,13 @@ class Camera2Controller(
                 val glOutputConfig = OutputConfiguration(glInputSurface).apply {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         setMirrorMode(OutputConfiguration.MIRROR_MODE_NONE)
+                        if (selectedDrProfile != DynamicRangeProfiles.STANDARD) {
+                            setDynamicRangeProfile(selectedDrProfile)
+                        }
                     }
                 }
                 outputConfigs.add(glOutputConfig)
+                Log.i(TAG, "Camera2 OutputConfiguration camera=${spec.cameraId}, dynamicRangeProfile=${dynamicRangeProfileName(selectedDrProfile)}, colorProfile=${_state.value.colorProfile}, fps=${_state.value.targetFps}")
             } else {
                 Log.w(TAG, "GL input surface invalid, falling back to direct SurfaceView")
                 outputConfigs.add(OutputConfiguration(surface))
@@ -705,8 +745,16 @@ class Camera2Controller(
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
+                        activeSessionDynamicRangeProfile = selectedDrProfile
+                        if (selectedDrProfile != DynamicRangeProfiles.STANDARD) {
+                            hardwareHlgFallback = false
+                        }
                         val status = when (_state.value.colorProfile) {
-                            ColorProfile.HLG_10BIT -> HdrPipelineStatus.CURVE_HLG10
+                            ColorProfile.HLG_10BIT -> if (selectedDrProfile != DynamicRangeProfiles.STANDARD) {
+                                HdrPipelineStatus.HW_HLG10
+                            } else {
+                                HdrPipelineStatus.CURVE_HLG10
+                            }
                             ColorProfile.HDR10_PLUS -> HdrPipelineStatus.HDR10_PLUS
                             else -> HdrPipelineStatus.NONE
                         }
@@ -716,7 +764,14 @@ class Camera2Controller(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.e(TAG, "CaptureSession configuration failed")
+                        Log.e(TAG, "CaptureSession configuration failed (dynamicRangeProfile=${dynamicRangeProfileName(selectedDrProfile)}, forceStandardFallback=$forceStandardFallback)")
+                        if (!forceStandardFallback && selectedDrProfile != DynamicRangeProfiles.STANDARD) {
+                            Log.w(TAG, "Retrying CaptureSession with DynamicRangeProfiles.STANDARD fallback")
+                            hardwareHlgFallback = true
+                            cameraHandler?.post {
+                                startCaptureSession(forceStandardFallback = true, onConfigured = onConfigured)
+                            }
+                        }
                     }
                 }
             )
@@ -904,16 +959,19 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.CONTROL_AE_LOCK, state.isAeAfLocked)
 
-            // Highlight headroom bias: In HLG10, HDR10+, and PIXEL-LOG modes, bias by -1.0 EV below user's EV compensation
-            val isHdrOrLog = state.colorProfile == ColorProfile.HLG_10BIT ||
-                    state.colorProfile == ColorProfile.HDR10_PLUS ||
-                    state.colorProfile == ColorProfile.FLAT_LOG
+            // Highlight headroom bias: In 8-bit STANDARD capture feeding HLG10/HDR10+/PIXEL-LOG curves,
+            // bias AE by -1.0 EV below user's EV compensation before GL +1.0 EV recovery.
+            // Native 10-bit Camera2 hardware dynamic range preserves HDR highlights natively (1.0x gain).
+            val useSdrHeadroomBias = activeSessionDynamicRangeProfile == DynamicRangeProfiles.STANDARD &&
+                    (state.colorProfile == ColorProfile.HLG_10BIT ||
+                     state.colorProfile == ColorProfile.HDR10_PLUS ||
+                     state.colorProfile == ColorProfile.FLAT_LOG)
 
             val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) ?: android.util.Rational(1, 3)
             val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-6, 6)
             val stepVal = step.toFloat().coerceAtLeast(0.01f)
 
-            val targetEv = if (isHdrOrLog) state.evCompensation - 1.0f else state.evCompensation
+            val targetEv = if (useSdrHeadroomBias) state.evCompensation - 1.0f else state.evCompensation
             val evIndex = (targetEv / stepVal).roundToInt().coerceIn(range.lower, range.upper)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
 
@@ -2125,8 +2183,20 @@ class Camera2Controller(
      * with ZERO CameraCaptureSession restart and ZERO SurfaceView recreation!
      */
     fun setColorProfile(profile: ColorProfile) {
+        hardwareHlgFallback = false
+        val spec = _state.value.currentSensorSpec
+        val targetDrProfile = if (spec != null) {
+            resolveTargetDynamicRangeProfile(spec, profile)
+        } else {
+            DynamicRangeProfiles.STANDARD
+        }
+
         val status = when (profile) {
-            ColorProfile.HLG_10BIT -> HdrPipelineStatus.CURVE_HLG10
+            ColorProfile.HLG_10BIT -> if (targetDrProfile != DynamicRangeProfiles.STANDARD) {
+                HdrPipelineStatus.HW_HLG10
+            } else {
+                HdrPipelineStatus.CURVE_HLG10
+            }
             ColorProfile.HDR10_PLUS -> HdrPipelineStatus.HDR10_PLUS
             else -> HdrPipelineStatus.NONE
         }
@@ -2137,8 +2207,13 @@ class Camera2Controller(
         hlgGlRenderer?.setColorMode(profile)
         persistState()
 
-        // Update sensor tone curves on the fly without stopping repeating stream
-        createAndSetRepeatingRequest()
+        if (spec != null && captureSession != null && targetDrProfile != activeSessionDynamicRangeProfile) {
+            Log.i(TAG, "Reconfiguring CaptureSession for DynamicRangeProfile=${dynamicRangeProfileName(targetDrProfile)} (prev=${dynamicRangeProfileName(activeSessionDynamicRangeProfile)})")
+            startCaptureSession()
+        } else {
+            // Zero-restart instant GL switch on STANDARD hardware or REC.709 <-> PIXEL-LOG
+            createAndSetRepeatingRequest()
+        }
     }
 
     /**
@@ -2497,6 +2572,7 @@ class Camera2Controller(
             Log.w(TAG, "Cannot flip camera while recording")
             return
         }
+        hardwareHlgFallback = false
 
         val isCurrentlyFront = _state.value.isFrontCamera
         val targetIsFront = !isCurrentlyFront

@@ -2,6 +2,8 @@ package com.kunal.pixelcineraw.gl
 
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.hardware.DataSpace
+import android.hardware.camera2.params.DynamicRangeProfiles
 import android.opengl.*
 import android.os.Handler
 import android.os.HandlerThread
@@ -125,28 +127,34 @@ uniform sampler2D sPrevHistory;
 uniform int uHasPrev;
 uniform int uIso;
 uniform int uMaxIso;
+uniform int uInputRangeMode; // 0 = STANDARD Rec.709, 1 = BT.2020 HLG10, 2 = BT.2020 PQ
 uniform vec2 uOesTexelSize;
 uniform vec2 uHistTexelSize;
 varying vec2 vOesCoord;
 varying vec2 vHistCoord;
 
 const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA_2020 = vec3(0.2627, 0.6780, 0.0593);
 
-vec2 rgbToCbCr(vec3 rgb, float y) {
+vec2 rgbToCbCr(vec3 rgb, float y, int inputMode) {
+    if (inputMode > 0) {
+        return vec2((rgb.b - y) / 1.8814, (rgb.r - y) / 1.4746);
+    }
     return vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
 }
 
 void main() {
+    vec3 lumaW = (uInputRangeMode > 0) ? LUMA_2020 : LUMA_709;
     vec3 c0 = texture2D(sOesTexture, vOesCoord).rgb;
-    float y0 = dot(c0, LUMA_709);
-    vec2 cbcr0 = rgbToCbCr(c0, y0);
+    float y0 = dot(c0, lumaW);
+    vec2 cbcr0 = rgbToCbCr(c0, y0, uInputRangeMode);
 
     vec2 dOes = uOesTexelSize * 1.5;
     float yAvg = 0.25 * (
-        dot(texture2D(sOesTexture, vOesCoord + vec2(-dOes.x, -dOes.y)).rgb, LUMA_709) +
-        dot(texture2D(sOesTexture, vOesCoord + vec2( dOes.x, -dOes.y)).rgb, LUMA_709) +
-        dot(texture2D(sOesTexture, vOesCoord + vec2(-dOes.x,  dOes.y)).rgb, LUMA_709) +
-        dot(texture2D(sOesTexture, vOesCoord + vec2( dOes.x,  dOes.y)).rgb, LUMA_709)
+        dot(texture2D(sOesTexture, vOesCoord + vec2(-dOes.x, -dOes.y)).rgb, lumaW) +
+        dot(texture2D(sOesTexture, vOesCoord + vec2( dOes.x, -dOes.y)).rgb, lumaW) +
+        dot(texture2D(sOesTexture, vOesCoord + vec2(-dOes.x,  dOes.y)).rgb, lumaW) +
+        dot(texture2D(sOesTexture, vOesCoord + vec2( dOes.x,  dOes.y)).rgb, lumaW)
     );
 
     if (uHasPrev == 0) {
@@ -220,6 +228,7 @@ uniform samplerExternalOES sTexture;
 uniform sampler2D sChromaHistory;
 uniform int uUseChromaHistory; // 0 = off, 1 = on (half-res motion-aligned chroma history)
 uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HDR10+ PQ
+uniform int uInputRangeMode; // 0 = STANDARD Rec.709, 1 = BT.2020 HLG10, 2 = BT.2020 PQ
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
@@ -238,6 +247,12 @@ const mat3 REC709_TO_REC2020 = mat3(
     0.3292820, 0.9195400, 0.0880132,
     0.0433136, 0.0113616, 0.8955952
 );
+// Rec.2020 to Rec.709 3x3 color conversion matrix (column-major in GLSL)
+const mat3 REC2020_TO_REC709 = mat3(
+     1.6604910, -0.1245505, -0.0181508,
+    -0.5876411,  1.1328999, -0.1005789,
+    -0.0728499, -0.0083494,  1.1187297
+);
 const vec3 LUMA_2020 = vec3(0.2627, 0.6780, 0.0593);
 
 // ITU-R BT.2100 / ARIB STD-B67 HLG OETF transfer parameters
@@ -251,6 +266,15 @@ float hlgOetf(float E) {
         return sqrt(3.0 * E);
     } else {
         return a * log(max(1e-6, 12.0 * E - b)) + c;
+    }
+}
+
+float hlgInvOetfScalar(float E_p) {
+    E_p = clamp(E_p, 0.0, 1.0);
+    if (E_p <= 0.5) {
+        return (E_p * E_p) / 3.0;
+    } else {
+        return (exp((E_p - c) / a) + b) / 12.0;
     }
 }
 
@@ -275,6 +299,30 @@ vec3 encodePq(vec3 linearBt2020) {
     vec3 den = vec3(1.0) + vec3(c3) * Lm1;
     vec3 pq = pow(num / den, vec3(m2));
     return mix(vec3(0.0), pq, step(vec3(1e-8), L));
+}
+
+// Inverse BT.2100 HLG OETF -> linear Rec.2020 (with 1000-nit OOTF gamma=1.2 when targeting PQ)
+vec3 decodeHlgToLinear2020(vec3 hlgRgb, int targetIsPq) {
+    vec3 scene = vec3(
+        hlgInvOetfScalar(hlgRgb.r),
+        hlgInvOetfScalar(hlgRgb.g),
+        hlgInvOetfScalar(hlgRgb.b)
+    );
+    if (targetIsPq == 1) {
+        float ys = max(dot(scene, LUMA_2020), 1e-6);
+        scene *= pow(ys, 0.2);
+    }
+    return max(vec3(0.0), scene);
+}
+
+// Inverse ST.2084 PQ EOTF -> linear Rec.2020 scaled so 1.0 = 1,000 nits
+vec3 decodePqToLinear2020(vec3 pqRgb) {
+    vec3 V = clamp(pqRgb, 0.0, 1.0);
+    vec3 Vm = pow(max(V, vec3(1e-10)), vec3(1.0 / m2));
+    vec3 num = max(Vm - vec3(c1), vec3(0.0));
+    vec3 den = max(vec3(c2) - vec3(c3) * Vm, vec3(1e-6));
+    vec3 L = pow(num / den, vec3(1.0 / m1));
+    return mix(vec3(0.0), L * 10.0, step(vec3(1e-6), V));
 }
 
 // Photographic Soft-Knee Highlight Shoulder in linear Rec.2020 space (800 -> 1000 nits)
@@ -327,8 +375,9 @@ vec3 applyCinemaTeal(vec3 color) {
 }
 
 // Arri-Style False Color Luminance Mapping
-vec3 applyFalseColor(vec3 color) {
-    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+vec3 applyFalseColor(vec3 color, int inputMode) {
+    vec3 lumaW = (inputMode > 0) ? LUMA_2020 : vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(color, lumaW);
     float ire = luma * 100.0;
     if (ire >= 98.0) return vec3(1.0, 0.0, 0.0); // Red: 98%+ clipping
     if (ire >= 80.0) return vec3(1.0, 0.85, 0.0); // Yellow: 80-97% highlights
@@ -391,14 +440,23 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord, float amp) {
     return max(vec3(0.0), color + vec3(dither));
 }
 
-// Rec.709 RGB <-> YCbCr conversion (keeps luminance Y sharp during chroma stripping)
+// Rec.709 / Rec.2020 RGB <-> YCbCr conversion (keeps luminance Y sharp during chroma stripping)
 const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
 
-vec2 rgbToCbCr(vec3 rgb, float y) {
+vec2 rgbToCbCr(vec3 rgb, float y, int inputMode) {
+    if (inputMode > 0) {
+        return vec2((rgb.b - y) / 1.8814, (rgb.r - y) / 1.4746);
+    }
     return vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
 }
 
-vec3 yCbCrToRgb(float y, vec2 cbcr) {
+vec3 yCbCrToRgb(float y, vec2 cbcr, int inputMode) {
+    if (inputMode > 0) {
+        float r = y + 1.4746 * cbcr.y;
+        float g = y - 0.164553 * cbcr.x - 0.571353 * cbcr.y;
+        float b = y + 1.8814 * cbcr.x;
+        return clamp(vec3(r, g, b), 0.0, 1.0);
+    }
     float r = y + 1.5748 * cbcr.y;
     float g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;
     float b = y + 1.8556 * cbcr.x;
@@ -418,15 +476,17 @@ vec3 applyCinemaIspPass(
     int maxIso,
     sampler2D chromaHistoryTex,
     vec2 histUv,
-    int useChromaHistory
+    int useChromaHistory,
+    int inputMode
 ) {
     if (texelSize.x <= 0.0 || texelSize.y <= 0.0) {
         return center;
     }
 
+    vec3 lumaW = (inputMode > 0) ? LUMA_2020 : LUMA_709;
     vec2 stepIn = texelSize * 2.0;
     vec2 stepOut = texelSize * 10.0;
-    float yCenter = dot(center, LUMA_709);
+    float yCenter = dot(center, lumaW);
     float fIso = float(iso);
 
     // Inner 3x3 ring (2.0 texels) for local structural edges and fine chroma noise
@@ -439,14 +499,14 @@ vec3 applyCinemaIspPass(
     vec3 sS  = texture2D(tex, uv + vec2(      0.0,  stepIn.y)).rgb;
     vec3 sSE = texture2D(tex, uv + vec2( stepIn.x,  stepIn.y)).rgb;
 
-    float yNW = dot(sNW, LUMA_709);
-    float yN  = dot(sN,  LUMA_709);
-    float yNE = dot(sNE, LUMA_709);
-    float yW  = dot(sW,  LUMA_709);
-    float yE  = dot(sE,  LUMA_709);
-    float ySW = dot(sSW, LUMA_709);
-    float yS  = dot(sS,  LUMA_709);
-    float ySE = dot(sSE, LUMA_709);
+    float yNW = dot(sNW, lumaW);
+    float yN  = dot(sN,  lumaW);
+    float yNE = dot(sNE, lumaW);
+    float yW  = dot(sW,  lumaW);
+    float yE  = dot(sE,  lumaW);
+    float ySW = dot(sSW, lumaW);
+    float yS  = dot(sS,  lumaW);
+    float ySE = dot(sSE, lumaW);
 
     // Outer 3x3 ring (10.0 texels) to wipe out multi-pixel 8-12px red/green/blue chroma blotches
     vec3 oNW = texture2D(tex, uv + vec2(-stepOut.x, -stepOut.y)).rgb;
@@ -458,14 +518,14 @@ vec3 applyCinemaIspPass(
     vec3 oS  = texture2D(tex, uv + vec2(       0.0,  stepOut.y)).rgb;
     vec3 oSE = texture2D(tex, uv + vec2( stepOut.x,  stepOut.y)).rgb;
 
-    float yoNW = dot(oNW, LUMA_709);
-    float yoN  = dot(oN,  LUMA_709);
-    float yoNE = dot(oNE, LUMA_709);
-    float yoW  = dot(oW,  LUMA_709);
-    float yoE  = dot(oE,  LUMA_709);
-    float yoSW = dot(oSW, LUMA_709);
-    float yoS  = dot(oS,  LUMA_709);
-    float yoSE = dot(oSE, LUMA_709);
+    float yoNW = dot(oNW, lumaW);
+    float yoN  = dot(oN,  lumaW);
+    float yoNE = dot(oNE, lumaW);
+    float yoW  = dot(oW,  lumaW);
+    float yoE  = dot(oE,  lumaW);
+    float yoSW = dot(oSW, lumaW);
+    float yoS  = dot(oS,  lumaW);
+    float yoSE = dot(oSE, lumaW);
 
     // 1. Wide 10.0-Texel + Inner 2.0-Texel Edge-Aware Chroma (Cb/Cr) Stripper
     float chromaEdgeSigma = mix(0.085, 0.145, smoothstep(100.0, 800.0, fIso));
@@ -488,14 +548,14 @@ vec3 applyCinemaIspPass(
     float woS  = clamp(1.0 - abs(yCenter - yoS)  / chromaEdgeSigma, 0.0, 1.0); woS  = woS  * woS;
     float woSE = clamp(1.0 - abs(yCenter - yoSE) / chromaEdgeSigma, 0.0, 1.0); woSE = woSE * woSE * 0.75;
 
-    vec2 cbcrCenter = rgbToCbCr(center, yCenter);
+    vec2 cbcrCenter = rgbToCbCr(center, yCenter, inputMode);
     vec2 cbcrAccum = cbcrCenter
-        + rgbToCbCr(sNW, yNW) * wiNW + rgbToCbCr(sN, yN) * wiN + rgbToCbCr(sNE, yNE) * wiNE
-        + rgbToCbCr(sW,  yW)  * wiW                            + rgbToCbCr(sE,  yE)  * wiE
-        + rgbToCbCr(sSW, ySW) * wiSW + rgbToCbCr(sS, yS) * wiS + rgbToCbCr(sSE, ySE) * wiSE
-        + rgbToCbCr(oNW, yoNW) * woNW + rgbToCbCr(oN, yoN) * woN + rgbToCbCr(oNE, yoNE) * woNE
-        + rgbToCbCr(oW,  yoW)  * woW                             + rgbToCbCr(oE,  yoE)  * woE
-        + rgbToCbCr(oSW, yoSW) * woSW + rgbToCbCr(oS, yoS) * woS + rgbToCbCr(oSE, yoSE) * woSE;
+        + rgbToCbCr(sNW, yNW, inputMode) * wiNW + rgbToCbCr(sN, yN, inputMode) * wiN + rgbToCbCr(sNE, yNE, inputMode) * wiNE
+        + rgbToCbCr(sW,  yW,  inputMode) * wiW                                       + rgbToCbCr(sE,  yE,  inputMode) * wiE
+        + rgbToCbCr(sSW, ySW, inputMode) * wiSW + rgbToCbCr(sS, yS, inputMode) * wiS + rgbToCbCr(sSE, ySE, inputMode) * wiSE
+        + rgbToCbCr(oNW, yoNW, inputMode) * woNW + rgbToCbCr(oN, yoN, inputMode) * woN + rgbToCbCr(oNE, yoNE, inputMode) * woNE
+        + rgbToCbCr(oW,  yoW,  inputMode) * woW                                        + rgbToCbCr(oE,  yoE,  inputMode) * woE
+        + rgbToCbCr(oSW, yoSW, inputMode) * woSW + rgbToCbCr(oS, yoS, inputMode) * woS + rgbToCbCr(oSE, yoSE, inputMode) * woSE;
     float totalChromaWeight = 1.0
         + wiNW + wiN + wiNE + wiW + wiE + wiSW + wiS + wiSE
         + woNW + woN + woNE + woW + woE + woSW + woS + woSE;
@@ -527,11 +587,11 @@ vec3 applyCinemaIspPass(
     float isoClarityFade = 1.0 - 0.35 * smoothstep(400.0, 1600.0, fIso);
     float yOut = clamp(yCenter + softDetail * (0.24 * edgeGate * shadowClarityGate * isoClarityFade), 0.0, 1.0);
 
-    vec3 rgb = yCbCrToRgb(yOut, cbcrOut);
+    vec3 rgb = yCbCrToRgb(yOut, cbcrOut, inputMode);
 
     // 3. Non-Crushing Sub-Floor Chroma Neutralizer (runs AFTER all sTexture & history sampling):
     // Eliminates high-ISO sensor dark-current tint without reducing yPost brightness or washing out dim walls.
-    float yPost = dot(rgb, LUMA_709);
+    float yPost = dot(rgb, lumaW);
     float isoNorm = float(iso) / max(float(maxIso), 800.0);
     float isoFactor = smoothstep(0.30, 0.75, isoNorm);
     float subFloorNeutral = (1.0 - smoothstep(0.035, 0.095, yPost)) * isoFactor;
@@ -552,6 +612,28 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
+vec3 decodeInputToLinearBt2020(vec3 color, int inputMode, int targetIsPq, int iso, int maxIso, float expTrim) {
+    if (inputMode == 1) {
+        // Native 10-bit Camera2 BT.2020 HLG10 input (no pow(2.2), no REC709_TO_REC2020, no +1 EV SDR hack)
+        return decodeHlgToLinear2020(color, targetIsPq) * expTrim;
+    } else if (inputMode == 2) {
+        // Native 10-bit Camera2 BT.2020 PQ input (no pow(2.2), no REC709_TO_REC2020, no +1 EV SDR hack)
+        return decodePqToLinear2020(color) * expTrim;
+    } else {
+        // Standard 8-bit Rec.709 input: linearize -> high-ISO black pedestal settle -> +1.0 EV recovery -> Rec.2020
+        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
+        float isoNormLin = float(iso) / max(float(maxIso), 800.0);
+        float isoFactorLin = smoothstep(0.30, 0.75, isoNormLin);
+        linearRgb = max(vec3(0.0), linearRgb - vec3(0.00016 * isoFactorLin));
+
+        linearRgb *= expTrim * 2.0;
+        float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+        float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
+        linearRgb *= (compressedLuma / luma);
+        return max(vec3(0.0), REC709_TO_REC2020 * linearRgb);
+    }
+}
+
 void main() {
     vec4 src = texture2D(sTexture, vTextureCoord);
     vec3 color = src.rgb;
@@ -570,7 +652,8 @@ void main() {
             uMaxIso,
             sChromaHistory,
             vHistTexCoord,
-            uUseChromaHistory
+            uUseChromaHistory,
+            uInputRangeMode
         );
     }
 
@@ -584,11 +667,11 @@ void main() {
     }
 
     if (uFalseColor == 1) {
-        gl_FragColor = vec4(applyFalseColor(color), 1.0);
+        gl_FragColor = vec4(applyFalseColor(color, uInputRangeMode), 1.0);
         return;
     }
 
-    if (uCinemaIsp == 1 && (uColorMode == 0 || uColorMode == 1)) {
+    if (uCinemaIsp == 1 && uInputRangeMode == 0 && (uColorMode == 0 || uColorMode == 1)) {
         float lumaCheck = dot(color, vec3(0.2126, 0.7152, 0.0722));
         if (lumaCheck > 0.78) {
             color = applyFilmicHighlightRollOff(color);
@@ -596,48 +679,43 @@ void main() {
     }
 
     if (uColorMode == 2) {
-        // HLG / BT.2020 Mode: linearize -> high-ISO black pedestal settle -> +1.0 EV recovery -> Rec.2020 highlight shoulder -> HLG OETF -> 10-bit dither
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        float isoNormLin = float(uIso) / max(float(uMaxIso), 800.0);
-        float isoFactorLin = smoothstep(0.30, 0.75, isoNormLin);
-        linearRgb = max(vec3(0.0), linearRgb - vec3(0.00016 * isoFactorLin));
-
-        linearRgb *= uExposureTrim * 2.0;
-        float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
-        float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
-        linearRgb *= (compressedLuma / luma);
-        vec3 rec2020 = max(vec3(0.0), REC709_TO_REC2020 * linearRgb);
+        // HLG / BT.2020 Mode: decode native 10-bit HLG/PQ or linearize Rec.709 -> Rec.2020 Soft-Knee -> HLG OETF -> 10-bit dither
+        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim);
         rec2020 = applyHdrPhotographicHighlightRollOff(rec2020);
         vec3 hlgRgb = clamp(encodeHlg(rec2020), 0.0, 1.0);
         hlgRgb = clamp(applyTriangularIgnDither(hlgRgb, gl_FragCoord.xy, 0.5 / 1023.0), 0.0, 1.0);
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
-        // HDR10+ (SMPTE ST.2084 PQ): linearize -> high-ISO black pedestal settle -> +1.0 EV recovery -> 800->1000 nit Rec.2020 Soft-Knee -> PQ OETF -> 10-bit dither
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        float isoNormLin = float(uIso) / max(float(uMaxIso), 800.0);
-        float isoFactorLin = smoothstep(0.30, 0.75, isoNormLin);
-        linearRgb = max(vec3(0.0), linearRgb - vec3(0.00016 * isoFactorLin));
-
-        linearRgb *= uExposureTrim * 2.0;
-        float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
-        float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
-        linearRgb *= (compressedLuma / luma);
-        vec3 rec2020 = max(vec3(0.0), REC709_TO_REC2020 * linearRgb);
+        // HDR10+ (SMPTE ST.2084 PQ): decode native 10-bit PQ/HLG or linearize Rec.709 -> 800->1000 nit Rec.2020 Soft-Knee -> PQ OETF -> 10-bit dither
+        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, uExposureTrim);
         rec2020 = applyHdrPhotographicHighlightRollOff(rec2020);
         vec3 pqRgb = clamp(encodePq(rec2020), 0.0, 1.0);
         pqRgb = clamp(applyTriangularIgnDither(pqRgb, gl_FragCoord.xy, 0.5 / 1023.0), 0.0, 1.0);
         gl_FragColor = vec4(pqRgb, 1.0);
     } else if (uColorMode == 1) {
-        // PIXEL-LOG (uColorMode == 1): +1.0 EV (2.0x) midtone recovery
-        vec3 linearRgb = color * uExposureTrim * 2.0;
+        // PIXEL-LOG (uColorMode == 1)
+        vec3 logIn = color;
+        if (uInputRangeMode > 0) {
+            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, 1.0);
+            vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+            logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+        }
+        vec3 linearRgb = logIn * uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
         linearRgb *= (compressedLuma / luma);
         vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     } else {
-        // REC.709 (uColorMode == 0): clean Rec.709 output
+        // REC.709 (uColorMode == 0)
         vec3 trimmed = color * uExposureTrim;
+        if (uInputRangeMode > 0) {
+            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim);
+            vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+            float l709 = max(dot(lin709, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+            vec3 tm709 = lin709 * ((l709 / (1.0 + l709)) / l709);
+            trimmed = pow(clamp(tm709, 0.0, 1.0), vec3(1.0 / 2.2));
+        }
         vec3 dithered = clamp(applyTriangularIgnDither(trimmed, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     }
@@ -692,6 +770,7 @@ void main() {
     private var uUseChromaHistoryLoc: Int = -1
     private var uTexelSizeLoc: Int = -1
     private var uColorModeLoc: Int = -1
+    private var uInputRangeModeLoc: Int = -1
     private var uFalseColorLoc: Int = -1
     private var uLutPresetLoc: Int = -1
     private var uDebandLoc: Int = -1
@@ -713,6 +792,7 @@ void main() {
     private var histUHasPrevLoc: Int = -1
     private var histUIsoLoc: Int = -1
     private var histUMaxIsoLoc: Int = -1
+    private var histUInputRangeModeLoc: Int = -1
     private var histUOesTexelSizeLoc: Int = -1
     private var histUHistTexelSizeLoc: Int = -1
     private val histFboIds = IntArray(2)
@@ -778,6 +858,27 @@ void main() {
     @Volatile
     var currentColorMode: Int = 0
         private set
+
+    @Volatile
+    private var configuredInputRangeMode: Int = 0 // 0 = STANDARD Rec.709, 1 = BT.2020 HLG10, 2 = BT.2020 PQ
+    @Volatile
+    private var effectiveInputRangeMode: Int = 0
+    private var lastLoggedDataSpace: Int = -1
+    private var lastLoggedEffectiveInputMode: Int = -1
+
+    fun setInputDynamicRangeProfile(profile: Long) {
+        val mode = when (profile) {
+            DynamicRangeProfiles.HLG10 -> 1
+            DynamicRangeProfiles.HDR10, DynamicRangeProfiles.HDR10_PLUS -> 2
+            else -> 0
+        }
+        if (configuredInputRangeMode != mode) {
+            configuredInputRangeMode = mode
+            effectiveInputRangeMode = mode
+            histResetRequested = true
+            hasLoggedFirstFrame = false
+        }
+    }
 
     @Volatile
     var displayRotation: Int = Surface.ROTATION_90
@@ -1435,6 +1536,7 @@ void main() {
         sChromaHistoryLoc = GLES20.glGetUniformLocation(programId, "sChromaHistory")
         uUseChromaHistoryLoc = GLES20.glGetUniformLocation(programId, "uUseChromaHistory")
         uColorModeLoc = GLES20.glGetUniformLocation(programId, "uColorMode")
+        uInputRangeModeLoc = GLES20.glGetUniformLocation(programId, "uInputRangeMode")
         uTexelSizeLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
         uFalseColorLoc = GLES20.glGetUniformLocation(programId, "uFalseColor")
         uLutPresetLoc = GLES20.glGetUniformLocation(programId, "uLutPreset")
@@ -1470,6 +1572,7 @@ void main() {
                 histUHasPrevLoc = GLES20.glGetUniformLocation(histProgramId, "uHasPrev")
                 histUIsoLoc = GLES20.glGetUniformLocation(histProgramId, "uIso")
                 histUMaxIsoLoc = GLES20.glGetUniformLocation(histProgramId, "uMaxIso")
+                histUInputRangeModeLoc = GLES20.glGetUniformLocation(histProgramId, "uInputRangeMode")
                 histUOesTexelSizeLoc = GLES20.glGetUniformLocation(histProgramId, "uOesTexelSize")
                 histUHistTexelSizeLoc = GLES20.glGetUniformLocation(histProgramId, "uHistTexelSize")
             }
@@ -1739,6 +1842,29 @@ void main() {
         return EGL14.EGL_NO_SURFACE
     }
 
+    @android.annotation.SuppressLint("WrongConstant")
+    private fun resolveInputModeFromDataSpace(ds: Int): Int {
+        if (ds == DataSpace.DATASPACE_UNKNOWN) {
+            return configuredInputRangeMode
+        }
+        val std = DataSpace.getStandard(ds)
+        val xfer = DataSpace.getTransfer(ds)
+        return when {
+            xfer == DataSpace.TRANSFER_ST2084 -> 2
+            xfer == DataSpace.TRANSFER_HLG -> 1
+            std == DataSpace.STANDARD_BT2020 && configuredInputRangeMode > 0 -> configuredInputRangeMode
+            else -> 0
+        }
+    }
+
+    @android.annotation.SuppressLint("WrongConstant")
+    private fun logDataSpaceChange(ds: Int, resolvedInputMode: Int) {
+        val std = DataSpace.getStandard(ds)
+        val xfer = DataSpace.getTransfer(ds)
+        val range = DataSpace.getRange(ds)
+        Log.i(TAG, "SurfaceTexture dataSpace=0x${Integer.toHexString(ds)} (std=$std, xfer=$xfer, range=$range) -> uInputRangeMode=$resolvedInputMode")
+    }
+
     /**
      * Executes the shader render pass when a new Camera2 frame arrives.
      * ALWAYS calls eglMakeCurrent BEFORE surfaceTexture.updateTexImage()!
@@ -1766,6 +1892,19 @@ void main() {
             val frameTs = st.timestamp
             frameNoiseCounter = (frameNoiseCounter + 1) and 0x3FF
             currentFrameSeed = (frameNoiseCounter * 0.61803398875f) % 1.0f
+
+            // Inspect hardware SurfaceTexture DataSpace (API 33+) to prevent double gamma / double Rec.2020 matrix
+            val ds = st.dataSpace
+            val resolvedInputMode = resolveInputModeFromDataSpace(ds)
+            if (effectiveInputRangeMode != resolvedInputMode) {
+                effectiveInputRangeMode = resolvedInputMode
+                histResetRequested = true
+            }
+            if (ds != lastLoggedDataSpace || resolvedInputMode != lastLoggedEffectiveInputMode) {
+                lastLoggedDataSpace = ds
+                lastLoggedEffectiveInputMode = resolvedInputMode
+                logDataSpaceChange(ds, resolvedInputMode)
+            }
 
             // 2b. Frame-Locked Hardware ISO Lookup & Continuous S-Curve Auto-ISO Gain Matching
             val matchedIso = timestampIsoMap.get(frameTs)
@@ -2034,6 +2173,9 @@ void main() {
         if (histUMaxIsoLoc != -1) {
             GLES20.glUniform1i(histUMaxIsoLoc, sensorMaxIso)
         }
+        if (histUInputRangeModeLoc != -1) {
+            GLES20.glUniform1i(histUInputRangeModeLoc, effectiveInputRangeMode)
+        }
         if (histUOesTexelSizeLoc != -1) {
             GLES20.glUniform2f(
                 histUOesTexelSizeLoc,
@@ -2097,6 +2239,9 @@ void main() {
         }
         GLES20.glUniformMatrix4fv(uAspectMatrixLoc, 1, false, aspectMatrix, 0)
         GLES20.glUniform1i(uColorModeLoc, currentColorMode)
+        if (uInputRangeModeLoc != -1) {
+            GLES20.glUniform1i(uInputRangeModeLoc, effectiveInputRangeMode)
+        }
         if (uFalseColorLoc != -1) {
             GLES20.glUniform1i(uFalseColorLoc, falseColor)
         }

@@ -444,26 +444,30 @@ class HevcLogRecorder(
                 } else {
                     listOf(MediaFormat.COLOR_RANGE_FULL)
                 }
+                val staticInfoAttempts = if (isHdr) listOf(true, false) else listOf(false)
                 for (colorRange in rangesToTry) {
-                    try {
-                        val videoFormat = createVideoFormat(
-                            targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode, colorRange
-                        )
-                        val encoder = MediaCodec.createEncoderByType(targetMime)
+                    for (includeStaticInfo in staticInfoAttempts) {
+                        try {
+                            val videoFormat = createVideoFormat(
+                                targetMime, width, height, fps, b, iFrameInterval, prof, colorProfile, intraFrameMode, colorRange, includeStaticInfo
+                            )
+                            val encoder = MediaCodec.createEncoderByType(targetMime)
 
-                        // Asynchronous Callback Mode: MUST be called before configure()
-                        encoder.setCallback(createVideoCallback(), videoHandler)
-                        encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        inputSurface = encoder.createInputSurface()
-                        videoEncoder = encoder
-                        configured = true
-                        Log.i(TAG, "Configured async video encoder: $targetMime, ${width}x${height}, ${fps}fps, ${b / 1_000_000}Mbps, prof=0x${Integer.toHexString(prof)}, range=$colorRange, iFrameInt=$iFrameInterval")
-                        break
-                    } catch (e: Exception) {
-                        lastEx = e
-                        videoEncoder?.release()
-                        videoEncoder = null
+                            // Asynchronous Callback Mode: MUST be called before configure()
+                            encoder.setCallback(createVideoCallback(), videoHandler)
+                            encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            inputSurface = encoder.createInputSurface()
+                            videoEncoder = encoder
+                            configured = true
+                            Log.i(TAG, "Configured async video encoder: $targetMime, ${width}x${height}, ${fps}fps, ${b / 1_000_000}Mbps, prof=0x${Integer.toHexString(prof)}, range=$colorRange, hdrStaticInfo=$includeStaticInfo, iFrameInt=$iFrameInterval")
+                            break
+                        } catch (e: Exception) {
+                            lastEx = e
+                            videoEncoder?.release()
+                            videoEncoder = null
+                        }
                     }
+                    if (configured) break
                 }
                 if (configured) break
             }
@@ -565,17 +569,24 @@ class HevcLogRecorder(
                     if (!format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
                         format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
                     }
+                    if (!format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                        format.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, createCta8613HdrStaticInfo())
+                    }
                 } else if (activeColorProfile == ColorProfile.HDR10_PLUS) {
                     format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
                     if (!format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
                         format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
                     }
+                    if (!format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                        format.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, createCta8613HdrStaticInfo())
+                    }
                 }
                 val outRange = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) format.getInteger(MediaFormat.KEY_COLOR_RANGE) else -1
                 val outStd = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else -1
                 val outXfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else -1
-                Log.i(TAG, "Encoder output format: profile=$activeColorProfile, std=$outStd, xfer=$outXfer, range=$outRange")
+                val hasHdrStaticInfo = format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+                Log.i(TAG, "Encoder output format: profile=$activeColorProfile, std=$outStd, xfer=$outXfer, range=$outRange, hasHdrStaticInfo=$hasHdrStaticInfo")
                 enqueueMuxerCommand(MuxerCommand.AddVideoTrack(format))
             }
 
@@ -660,6 +671,30 @@ class HevcLogRecorder(
         }
     }
 
+    /**
+     * Builds the standard 25-byte CTA-861.3 Static Metadata Descriptor Type 1
+     * for Rec.2020 primaries, 1,000 cd/m² max / 0.0001 cd/m² min mastering display,
+     * and MaxCLL=1000 / MaxFALL=400.
+     */
+    private fun createCta8613HdrStaticInfo(): ByteBuffer {
+        return ByteBuffer.allocate(25).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(0.toByte())           // Type 1
+            putShort(35400.toShort()) // Display Primary Rx = 0.708 * 50000
+            putShort(14600.toShort()) // Display Primary Ry = 0.292 * 50000
+            putShort(8500.toShort())  // Display Primary Gx = 0.170 * 50000
+            putShort(39850.toShort()) // Display Primary Gy = 0.797 * 50000
+            putShort(6550.toShort())  // Display Primary Bx = 0.131 * 50000
+            putShort(2300.toShort())  // Display Primary By = 0.046 * 50000
+            putShort(15635.toShort()) // White Point Wx = 0.3127 * 50000
+            putShort(16450.toShort()) // White Point Wy = 0.3290 * 50000
+            putShort(1000.toShort())  // Max Mastering Luminance = 1000 cd/m²
+            putShort(1.toShort())     // Min Mastering Luminance = 0.0001 cd/m² (0.0001 units)
+            putShort(1000.toShort())  // MaxCLL = 1000 cd/m²
+            putShort(400.toShort())   // MaxFALL = 400 cd/m²
+            flip()
+        }
+    }
+
     private fun createVideoFormat(
         mime: String,
         width: Int,
@@ -670,7 +705,8 @@ class HevcLogRecorder(
         profile: Int,
         colorProfile: ColorProfile,
         intraFrameMode: IntraFrameMode,
-        colorRange: Int = MediaFormat.COLOR_RANGE_FULL
+        colorRange: Int = MediaFormat.COLOR_RANGE_FULL,
+        includeHdrStaticInfo: Boolean = true
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -695,6 +731,9 @@ class HevcLogRecorder(
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
+                    if (includeHdrStaticInfo) {
+                        setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, createCta8613HdrStaticInfo())
+                    }
                     try {
                         setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing, true)
                     } catch (_: Exception) {}
@@ -703,6 +742,9 @@ class HevcLogRecorder(
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
+                    if (includeHdrStaticInfo) {
+                        setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, createCta8613HdrStaticInfo())
+                    }
                     try {
                         setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing, true)
                     } catch (_: Exception) {}
