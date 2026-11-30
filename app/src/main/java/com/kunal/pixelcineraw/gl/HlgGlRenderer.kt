@@ -377,12 +377,13 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
     float chromaBlend = mix(0.78, 0.98, smoothstep(100.0, 600.0, fIso)) * chromaToneMask;
     vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    // 2. Pitch-Black Pedestal Chroma Neutralizer (< 0.065): preserves 100% of dim-wall & mid-shadow color
-    float neutralCeil = mix(0.035, 0.065, smoothstep(400.0, 1500.0, fIso));
-    float shadowDepth = 1.0 - smoothstep(0.008, neutralCeil, yCenter);
-    float isoShadowScale = mix(0.35, 0.65, smoothstep(100.0, 1200.0, fIso));
-    float shadowNeutralWeight = shadowDepth * isoShadowScale;
-    cbcrOut = mix(cbcrOut, vec2(0.0), shadowNeutralWeight);
+    // 2. Chroma-Coherence Noise Gate: keeps 100% of real dim object colors (chromaMag >= 0.038)
+    // while pulling low-coherence high-ISO sensor pedestal red/magenta noise (yCenter < 0.22) to neutral
+    float chromaMag = length(cbcrStripped);
+    float noiseGate = (1.0 - smoothstep(0.015, 0.038, chromaMag))
+        * (1.0 - smoothstep(0.10, 0.22, yCenter))
+        * smoothstep(350.0, 1200.0, fIso);
+    cbcrOut = mix(cbcrOut, vec2(0.0), noiseGate);
 
     // 3. Edge-Preserving Flat-Shadow Luma Denoise + Crisp Structural Detail
     float gx = (yNE + 2.0 * yE + ySE) - (yNW + 2.0 * yW + ySW);

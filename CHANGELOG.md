@@ -4,6 +4,13 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.8] — 2026-11-30
+
+### Chroma-Coherence Noise Gate (`HlgGlRenderer.kt`)
+- **Color-Aware Pedestal Neutralizer:** Replaced the pure-luma shadow threshold with a Chroma-Coherence Noise Gate (`chromaMag = length(cbcrStripped)`). Real colored objects in dim light (`chromaMag >= 0.038`) keep **100% of their natural color**, while uncolored high-ISO sensor red/magenta pedestal noise (`yCenter < 0.22` and `chromaMag < 0.038`) neutralizes cleanly to pure black/charcoal.
+
+---
+
 ## [v2.1.7] — 2026-11-30
 
 ### Full Shadow Color Preservation (`HlgGlRenderer.kt`)
