@@ -460,6 +460,19 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
+// Luminance-driven uniform linear black toe:
+// Neutralizes sub-pedestal chroma (yLin < 0.009) and tapers all 3 RGB channels uniformly to 0.000
+// BEFORE Rec.2020 / HLG10 / HDR10+ PQ / PIXEL-LOG / REC.709 encoding so single-channel sparkles are impossible.
+vec3 applyLinearBlackToe(vec3 linearRgb, int iso) {
+    float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
+    float isoFactor = smoothstep(400.0, 1400.0, float(iso));
+    if (isoFactor <= 0.0 || yLin >= 0.009) {
+        return linearRgb;
+    }
+    vec3 neutralized = mix(linearRgb, vec3(yLin), (1.0 - smoothstep(0.0015, 0.009, yLin)) * isoFactor);
+    return neutralized * mix(1.0, smoothstep(0.0015, 0.0075, yLin), isoFactor);
+}
+
 void main() {
     vec4 src = texture2D(sTexture, vTextureCoord);
     vec3 color = src.rgb;
@@ -490,19 +503,11 @@ void main() {
         color = applyFilmicHighlightRollOff(color);
     }
 
-    // Apple-style Linear Pre-HDR Optical Black Clamp:
-    // Subtract ISO-scaled CMOS sensor dark-current pedestal (red/blue biased) in linear RGB space
-    // BEFORE Rec.2020 conversion and HLG10 / HDR10+ PQ OETF encoding so dark current isn't amplified 10x into purple static.
-    float blackPedestal = (uCinemaIsp == 1)
-        ? mix(0.0, 0.0045, smoothstep(450.0, 1500.0, float(uIso)))
-        : 0.0;
-    vec3 pedestalVec = blackPedestal * vec3(1.15, 0.92, 1.08);
-
     if (uColorMode == 2) {
-        // HLG / BT.2020 Mode: linearize -> optical black clamp -> +1.0 EV (2.0x) midtone recovery -> HLG OETF
+        // HLG / BT.2020 Mode: linearize -> uniform linear black toe -> +1.0 EV (2.0x) midtone recovery -> HLG OETF
         vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        if (blackPedestal > 0.0) {
-            linearRgb = max(linearRgb - pedestalVec, vec3(0.0));
+        if (uCinemaIsp == 1) {
+            linearRgb = applyLinearBlackToe(linearRgb, uIso);
         }
         linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
@@ -513,10 +518,10 @@ void main() {
         vec3 hlgRgb = clamp(encodeHlg(dithered), 0.0, 1.0);
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
-        // HDR10+ (SMPTE ST.2084 PQ): linearize -> optical black clamp -> +1.0 EV (2.0x) midtone recovery -> PQ OETF
+        // HDR10+ (SMPTE ST.2084 PQ): linearize -> uniform linear black toe -> +1.0 EV (2.0x) midtone recovery -> PQ OETF
         vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        if (blackPedestal > 0.0) {
-            linearRgb = max(linearRgb - pedestalVec, vec3(0.0));
+        if (uCinemaIsp == 1) {
+            linearRgb = applyLinearBlackToe(linearRgb, uIso);
         }
         linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
@@ -527,11 +532,11 @@ void main() {
         vec3 pqRgb = clamp(encodePq(dithered), 0.0, 1.0);
         gl_FragColor = vec4(pqRgb, 1.0);
     } else if (uColorMode == 1) {
-        // PIXEL-LOG (uColorMode == 1): optional linear optical black clamp -> +1.0 EV (2.0x) midtone recovery
+        // PIXEL-LOG (uColorMode == 1): optional uniform linear black toe -> +1.0 EV (2.0x) midtone recovery
         vec3 baseRgb = color;
-        if (blackPedestal > 0.0) {
-            vec3 lin = max(pow(max(vec3(0.0), baseRgb), vec3(2.2)) - pedestalVec, vec3(0.0));
-            baseRgb = pow(lin, vec3(1.0 / 2.2));
+        if (uCinemaIsp == 1 && uIso > 400) {
+            vec3 lin = applyLinearBlackToe(pow(max(vec3(0.0), baseRgb), vec3(2.2)), uIso);
+            baseRgb = pow(max(vec3(0.0), lin), vec3(1.0 / 2.2));
         }
         vec3 linearRgb = baseRgb * uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
@@ -540,11 +545,11 @@ void main() {
         vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     } else {
-        // REC.709 (uColorMode == 0): clean Rec.709 output with optional linear high-ISO black clamp
+        // REC.709 (uColorMode == 0): clean Rec.709 output with optional uniform linear high-ISO black toe
         vec3 baseRgb = color;
-        if (blackPedestal > 0.0) {
-            vec3 lin = max(pow(max(vec3(0.0), baseRgb), vec3(2.2)) - pedestalVec, vec3(0.0));
-            baseRgb = pow(lin, vec3(1.0 / 2.2));
+        if (uCinemaIsp == 1 && uIso > 400) {
+            vec3 lin = applyLinearBlackToe(pow(max(vec3(0.0), baseRgb), vec3(2.2)), uIso);
+            baseRgb = pow(max(vec3(0.0), lin), vec3(1.0 / 2.2));
         }
         vec3 trimmed = baseRgb * uExposureTrim;
         vec3 dithered = clamp(applyTriangularIgnDither(trimmed, gl_FragCoord.xy), 0.0, 1.0);

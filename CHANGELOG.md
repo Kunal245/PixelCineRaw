@@ -4,6 +4,13 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.10] — 2026-11-30
+
+### Luminance-Driven Uniform Linear Black Toe (`HlgGlRenderer.kt`)
+- **Zero-Sparkle Sub-Pedestal Neutralizer & Uniform Toe:** Replaced per-channel optical-black subtraction (which could leave single-channel Red or Blue dark-current spikes for `ST.2084 PQ` to amplify) with a luminance-driven uniform linear black toe (`applyLinearBlackToe`). Sub-pedestal chroma (`yLin < 0.009`) smoothly converges to neutral `vec3(yLin)` and scales uniformly to `0.000` (`smoothstep(0.0015, 0.0075, yLin)`) scaled by high ISO (`smoothstep(400.0, 1400.0, fIso)`), keeping real dim objects (`yLin > 0.01`) 100% untouched.
+
+---
+
 ## [v2.1.9] — 2026-11-30
 
 ### Apple-Style Linear Pre-HDR Optical Black Clamp (`HlgGlRenderer.kt`)
