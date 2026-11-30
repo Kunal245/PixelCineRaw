@@ -89,13 +89,57 @@ class HlgGlRenderer(private val context: Context? = null) {
         private const val VERTEX_SHADER_CODE = """
 uniform mat4 uSTMatrix;
 uniform mat4 uAspectMatrix;
+uniform mat4 uHistoryMatrix;
 attribute vec4 aPosition;
 attribute vec4 aTextureCoord;
 varying vec2 vTextureCoord;
+varying vec2 vHistoryCoord;
 
 void main() {
     gl_Position = aPosition;
     vTextureCoord = (uSTMatrix * uAspectMatrix * aTextureCoord).xy;
+    vHistoryCoord = (uHistoryMatrix * aTextureCoord).xy;
+}
+"""
+
+        private const val HISTORY_VERTEX_SHADER_CODE = """
+uniform mat4 uSTMatrix;
+attribute vec4 aPosition;
+attribute vec4 aTextureCoord;
+varying vec2 vOesCoord;
+varying vec2 vHistCoord;
+
+void main() {
+    gl_Position = aPosition;
+    vOesCoord = (uSTMatrix * aTextureCoord).xy;
+    vHistCoord = aTextureCoord.xy;
+}
+"""
+
+        private const val HISTORY_FRAGMENT_SHADER_CODE = """
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+
+uniform samplerExternalOES sTexture;
+uniform sampler2D sPrevHistory;
+uniform int uIso;
+uniform int uResetHistory;
+varying vec2 vOesCoord;
+varying vec2 vHistCoord;
+
+void main() {
+    vec3 currRgb = texture2D(sTexture, vOesCoord).rgb;
+    vec3 currLinear = pow(max(vec3(0.0), currRgb), vec3(2.2));
+    if (uResetHistory == 1) {
+        gl_FragColor = vec4(currLinear, 1.0);
+        return;
+    }
+    vec3 prevLinear = texture2D(sPrevHistory, vHistCoord).rgb;
+    float yLin = dot(currLinear, vec3(0.2126, 0.7152, 0.0722));
+    float diff = length(currLinear - prevLinear) / max(yLin, 0.012);
+    float alpha = mix(0.75, 0.0, smoothstep(0.16, 0.50, diff)) * smoothstep(200.0, 850.0, float(uIso));
+    vec3 denoisedLinear = mix(currLinear, prevLinear, alpha);
+    gl_FragColor = vec4(denoisedLinear, 1.0);
 }
 """
 
@@ -126,16 +170,19 @@ void main() {
 precision highp float;
 
 uniform samplerExternalOES sTexture;
+uniform sampler2D sHistoryTexture;
 uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HDR10+ PQ
 uniform int uFalseColor; // 0 = off, 1 = on
 uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
-uniform int uCinemaIsp;  // 0 = off, 1 = on (Apple-style 9-tap chroma stripper, shadow de-band grain, edge clarity, filmic shoulder)
+uniform int uCinemaIsp;  // 0 = off, 1 = on (10-texel chroma stripper, temporal history, dark-current balancer, edge clarity)
+uniform int uUseHistory; // 0 = off/reset, 1 = active temporal history blend
 uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth ISO-scaled ISP behavior
 uniform float uFrameSeed; // Temporal blue-noise phase seed in [0, 1)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
 varying vec2 vTextureCoord;
+varying vec2 vHistoryCoord;
 
 // Rec.709 to Rec.2020 3x3 color conversion matrix (column-major in GLSL)
 const mat3 REC709_TO_REC2020 = mat3(
@@ -455,17 +502,19 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
-// Luminance-driven linear dark-current neutralizer with soft non-crushing toe:
-// Neutralizes covered-lens dark-current chroma (yLin < 0.0032) to pure neutral vec3(yLin)
-// with a gentle 0.35 soft floor (never hard crushing shadows to zero) before HDR/Log encoding.
-vec3 applyLinearBlackToe(vec3 linearRgb, int iso) {
-    float yLin = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
-    float isoFactor = smoothstep(400.0, 1400.0, float(iso));
-    if (isoFactor <= 0.0 || yLin >= 0.0032) {
-        return linearRgb;
+// Color-Preserving Dark-Current Pedestal Balancer:
+// Preserves 100% of luminance/brightness (never multiplies minC or yLin down -> zero crushed night shadows)
+// and keeps 100% of dim-object color (yLin >= 0.0055 -> zero monochrome desaturation),
+// while clamping only excess single-channel red/blue dark-current spikes above minC for yLin < 0.0055.
+vec3 applyDarkCurrentBalancer(vec3 denoisedLinear, int iso) {
+    float yLin = dot(denoisedLinear, vec3(0.2126, 0.7152, 0.0722));
+    float isoFactor = smoothstep(500.0, 1400.0, float(iso));
+    if (isoFactor <= 0.0 || yLin >= 0.0055) {
+        return denoisedLinear;
     }
-    vec3 neutralized = mix(linearRgb, vec3(yLin), (1.0 - smoothstep(0.0008, 0.0032, yLin)) * isoFactor);
-    return neutralized * mix(1.0, mix(0.35, 1.0, smoothstep(0.0006, 0.0024, yLin)), isoFactor);
+    float minC = min(denoisedLinear.r, min(denoisedLinear.g, denoisedLinear.b));
+    vec3 excessChroma = max(denoisedLinear - vec3(minC), vec3(0.0));
+    return vec3(minC) + excessChroma * mix(1.0, smoothstep(0.0005, 0.0055, yLin), isoFactor);
 }
 
 void main() {
@@ -480,13 +529,35 @@ void main() {
         color = applyCinemaIspPass(sTexture, vTextureCoord, uTexelSize, color, gl_FragCoord.xy, uIso, uFrameSeed);
     }
 
+    // Motion-Adaptive Temporal Accumulation + Color-Preserving Dark-Current Pedestal Balancer in Linear Space
+    vec3 denoisedLinear = vec3(0.0);
+    bool hasLinearDenoised = false;
+    if (uCinemaIsp == 1) {
+        vec3 currLinear = pow(max(vec3(0.0), color), vec3(2.2));
+        if (uUseHistory == 1 && uIso > 200) {
+            vec3 prevLinear = texture2D(sHistoryTexture, vHistoryCoord).rgb;
+            float yLin = dot(currLinear, vec3(0.2126, 0.7152, 0.0722));
+            float diff = length(currLinear - prevLinear) / max(yLin, 0.012);
+            float alpha = mix(0.75, 0.0, smoothstep(0.16, 0.50, diff)) * smoothstep(200.0, 850.0, float(uIso));
+            denoisedLinear = mix(currLinear, prevLinear, alpha);
+        } else {
+            denoisedLinear = currLinear;
+        }
+        denoisedLinear = applyDarkCurrentBalancer(denoisedLinear, uIso);
+        color = pow(max(vec3(0.0), denoisedLinear), vec3(1.0 / 2.2));
+        hasLinearDenoised = true;
+    }
+
     // 3D LUT Simulation pass
     if (uLutPreset == 1) {
         color = applyRec709Pro(color);
+        hasLinearDenoised = false;
     } else if (uLutPreset == 2) {
         color = applyKodak2383(color);
+        hasLinearDenoised = false;
     } else if (uLutPreset == 3) {
         color = applyCinemaTeal(color);
+        hasLinearDenoised = false;
     }
 
     if (uFalseColor == 1) {
@@ -495,15 +566,16 @@ void main() {
     }
 
     if (uCinemaIsp == 1) {
-        color = applyFilmicHighlightRollOff(color);
+        float lumaCheck = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        if (lumaCheck > 0.78) {
+            color = applyFilmicHighlightRollOff(color);
+            hasLinearDenoised = false;
+        }
     }
 
     if (uColorMode == 2) {
-        // HLG / BT.2020 Mode: linearize -> uniform linear black toe -> +1.0 EV (2.0x) midtone recovery -> HLG OETF
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        if (uCinemaIsp == 1) {
-            linearRgb = applyLinearBlackToe(linearRgb, uIso);
-        }
+        // HLG / BT.2020 Mode: linearize -> +1.0 EV (2.0x) midtone recovery -> HLG OETF
+        vec3 linearRgb = hasLinearDenoised ? denoisedLinear : pow(max(vec3(0.0), color), vec3(2.2));
         linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
@@ -513,11 +585,8 @@ void main() {
         vec3 hlgRgb = clamp(encodeHlg(dithered), 0.0, 1.0);
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
-        // HDR10+ (SMPTE ST.2084 PQ): linearize -> uniform linear black toe -> +1.0 EV (2.0x) midtone recovery -> PQ OETF
-        vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
-        if (uCinemaIsp == 1) {
-            linearRgb = applyLinearBlackToe(linearRgb, uIso);
-        }
+        // HDR10+ (SMPTE ST.2084 PQ): linearize -> +1.0 EV (2.0x) midtone recovery -> PQ OETF
+        vec3 linearRgb = hasLinearDenoised ? denoisedLinear : pow(max(vec3(0.0), color), vec3(2.2));
         linearRgb *= uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
@@ -527,26 +596,16 @@ void main() {
         vec3 pqRgb = clamp(encodePq(dithered), 0.0, 1.0);
         gl_FragColor = vec4(pqRgb, 1.0);
     } else if (uColorMode == 1) {
-        // PIXEL-LOG (uColorMode == 1): optional uniform linear black toe -> +1.0 EV (2.0x) midtone recovery
-        vec3 baseRgb = color;
-        if (uCinemaIsp == 1 && uIso > 400) {
-            vec3 lin = applyLinearBlackToe(pow(max(vec3(0.0), baseRgb), vec3(2.2)), uIso);
-            baseRgb = pow(max(vec3(0.0), lin), vec3(1.0 / 2.2));
-        }
-        vec3 linearRgb = baseRgb * uExposureTrim * 2.0;
+        // PIXEL-LOG (uColorMode == 1): +1.0 EV (2.0x) midtone recovery
+        vec3 linearRgb = color * uExposureTrim * 2.0;
         float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
         float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
         linearRgb *= (compressedLuma / luma);
         vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     } else {
-        // REC.709 (uColorMode == 0): clean Rec.709 output with optional uniform linear high-ISO black toe
-        vec3 baseRgb = color;
-        if (uCinemaIsp == 1 && uIso > 400) {
-            vec3 lin = applyLinearBlackToe(pow(max(vec3(0.0), baseRgb), vec3(2.2)), uIso);
-            baseRgb = pow(max(vec3(0.0), lin), vec3(1.0 / 2.2));
-        }
-        vec3 trimmed = baseRgb * uExposureTrim;
+        // REC.709 (uColorMode == 0): clean Rec.709 output
+        vec3 trimmed = color * uExposureTrim;
         vec3 dithered = clamp(applyTriangularIgnDither(trimmed, gl_FragCoord.xy), 0.0, 1.0);
         gl_FragColor = vec4(dithered, 1.0);
     }
@@ -595,17 +654,40 @@ void main() {
     private var aTextureCoordLoc: Int = -1
     private var uSTMatrixLoc: Int = -1
     private var uAspectMatrixLoc: Int = -1
+    private var uHistoryMatrixLoc: Int = -1
+    private var uSTextureLoc: Int = -1
+    private var uSHistoryTextureLoc: Int = -1
     private var uTexelSizeLoc: Int = -1
     private var uColorModeLoc: Int = -1
     private var uFalseColorLoc: Int = -1
     private var uLutPresetLoc: Int = -1
     private var uDebandLoc: Int = -1
     private var uCinemaIspLoc: Int = -1
+    private var uUseHistoryLoc: Int = -1
     private var uIsoLoc: Int = -1
     private var uFrameSeedLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
     private var frameNoiseCounter: Int = 0
     private var currentFrameSeed: Float = 0.0f
+
+    // Half-resolution (width/2 x height/2) RGBA16F Ping-Pong Temporal History FBOs
+    private var historyProgramId: Int = 0
+    private var historyAPositionLoc: Int = -1
+    private var historyATextureCoordLoc: Int = -1
+    private var historyUSTMatrixLoc: Int = -1
+    private var historySTextureLoc: Int = -1
+    private var historySPrevHistoryLoc: Int = -1
+    private var historyUIsoLoc: Int = -1
+    private var historyUResetHistoryLoc: Int = -1
+    private val historyFboIds = IntArray(2)
+    private val historyTexIds = IntArray(2)
+    private var historyReadIndex: Int = 0
+    private var historyWidth: Int = 0
+    private var historyHeight: Int = 0
+    private var historyValid: Boolean = false
+    private var historyFboSupported: Boolean = true
+    @Volatile
+    private var historyResetRequested: Boolean = true
 
     // Single-Pass 10-bit GL_RGB10_A2 FBO & Pass-Through Blit Shader
     private var blitProgramId: Int = 0
@@ -697,12 +779,14 @@ void main() {
     fun setFrontCamera(isFront: Boolean) {
         isFrontCamera = isFront
         hasLoggedFirstFrame = false
+        historyResetRequested = true
     }
 
     fun setCameraOrientation(isFront: Boolean, sensorOrientation: Int) {
         this.isFrontCamera = isFront
         this.sensorOrientation = sensorOrientation
         this.hasLoggedFirstFrame = false
+        historyResetRequested = true
     }
 
     fun setFalseColor(enabled: Boolean) {
@@ -734,6 +818,9 @@ void main() {
         private set
 
     fun setCinemaIspEnabled(enabled: Boolean) {
+        if (isCinemaIspEnabled != enabled) {
+            historyResetRequested = true
+        }
         isCinemaIspEnabled = enabled
     }
 
@@ -817,6 +904,8 @@ void main() {
     private val fboAspectMatrix = FloatArray(16)
     private val blitRotMatrix = FloatArray(16)
     private val blitFinalMatrix = FloatArray(16)
+    private val historyRotMatrix = FloatArray(16)
+    private val historyFinalMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
     private fun computeBlitPreviewMatrix(
@@ -851,8 +940,13 @@ void main() {
         return blitFinalMatrix
     }
 
-    private fun computePreviewMatrix(stMatrix: FloatArray, rotation: Int, isFront: Boolean): FloatArray {
-        System.arraycopy(stMatrix, 0, previewMatrix, 0, 16)
+    private fun computePreviewMatrix(
+        stMatrix: FloatArray,
+        rotation: Int,
+        isFront: Boolean,
+        outMatrix: FloatArray = previewMatrix
+    ): FloatArray {
+        System.arraycopy(stMatrix, 0, outMatrix, 0, 16)
         // OutputConfiguration.MIRROR_MODE_NONE ensures SurfaceTexture.getTransformMatrix(stMatrix)
         // aligns both Rear (90 deg) and Front (270 deg) sensors upright in ROTATION_0 portrait
         // without baked-in HAL mirroring. Screen-relative rotation is identical for both sensors.
@@ -863,30 +957,33 @@ void main() {
             else -> 0f // ROTATION_0 (portrait)
         }
         if (rotationDeg != 0f) {
-            Matrix.translateM(previewMatrix, 0, 0.5f, 0.5f, 0.0f)
-            Matrix.rotateM(previewMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
-            Matrix.translateM(previewMatrix, 0, -0.5f, -0.5f, 0.0f)
+            Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
+            Matrix.rotateM(outMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
+            Matrix.translateM(outMatrix, 0, -0.5f, -0.5f, 0.0f)
         }
 
         if (isFront) {
             // Horizontal mirror preview in screen space for natural selfie viewfinder across all rotations
-            Matrix.translateM(previewMatrix, 0, 0.5f, 0.5f, 0.0f)
-            Matrix.scaleM(previewMatrix, 0, -1.0f, 1.0f, 1.0f)
-            Matrix.translateM(previewMatrix, 0, -0.5f, -0.5f, 0.0f)
+            Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
+            Matrix.scaleM(outMatrix, 0, -1.0f, 1.0f, 1.0f)
+            Matrix.translateM(outMatrix, 0, -0.5f, -0.5f, 0.0f)
         }
 
-        return previewMatrix
+        return outMatrix
     }
 
-    private fun computeLandscapeEncoderMatrix(stMatrix: FloatArray): FloatArray {
-        System.arraycopy(stMatrix, 0, encoderMatrix, 0, 16)
+    private fun computeLandscapeEncoderMatrix(
+        stMatrix: FloatArray,
+        outMatrix: FloatArray = encoderMatrix
+    ): FloatArray {
+        System.arraycopy(stMatrix, 0, outMatrix, 0, 16)
         // Native ROTATION_90 landscape coordinates (un-mirrored) so MediaCodec always encodes
         // hardware-aligned upright, true-to-life landscape frames for both Rear and Front cameras.
         val rotationDeg = -90f
-        Matrix.translateM(encoderMatrix, 0, 0.5f, 0.5f, 0.0f)
-        Matrix.rotateM(encoderMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
-        Matrix.translateM(encoderMatrix, 0, -0.5f, -0.5f, 0.0f)
-        return encoderMatrix
+        Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
+        Matrix.rotateM(outMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
+        Matrix.translateM(outMatrix, 0, -0.5f, -0.5f, 0.0f)
+        return outMatrix
     }
 
     /**
@@ -1284,15 +1381,53 @@ void main() {
         aTextureCoordLoc = GLES20.glGetAttribLocation(programId, "aTextureCoord")
         uSTMatrixLoc = GLES20.glGetUniformLocation(programId, "uSTMatrix")
         uAspectMatrixLoc = GLES20.glGetUniformLocation(programId, "uAspectMatrix")
+        uHistoryMatrixLoc = GLES20.glGetUniformLocation(programId, "uHistoryMatrix")
+        uSTextureLoc = GLES20.glGetUniformLocation(programId, "sTexture")
+        uSHistoryTextureLoc = GLES20.glGetUniformLocation(programId, "sHistoryTexture")
         uColorModeLoc = GLES20.glGetUniformLocation(programId, "uColorMode")
         uTexelSizeLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
         uFalseColorLoc = GLES20.glGetUniformLocation(programId, "uFalseColor")
         uLutPresetLoc = GLES20.glGetUniformLocation(programId, "uLutPreset")
         uDebandLoc = GLES20.glGetUniformLocation(programId, "uDeband")
         uCinemaIspLoc = GLES20.glGetUniformLocation(programId, "uCinemaIsp")
+        uUseHistoryLoc = GLES20.glGetUniformLocation(programId, "uUseHistory")
         uIsoLoc = GLES20.glGetUniformLocation(programId, "uIso")
         uFrameSeedLoc = GLES20.glGetUniformLocation(programId, "uFrameSeed")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
+
+        // Assign distinct texture units immediately so samplerExternalOES (0) and sampler2D (1) never collide
+        GLES20.glUseProgram(programId)
+        if (uSTextureLoc != -1) GLES20.glUniform1i(uSTextureLoc, 0)
+        if (uSHistoryTextureLoc != -1) GLES20.glUniform1i(uSHistoryTextureLoc, 1)
+
+        // Compile half-res temporal history accumulation shader
+        val histVert = loadShader(GLES20.GL_VERTEX_SHADER, HISTORY_VERTEX_SHADER_CODE)
+        val histFrag = loadShader(GLES20.GL_FRAGMENT_SHADER, HISTORY_FRAGMENT_SHADER_CODE)
+        historyProgramId = GLES20.glCreateProgram()
+        GLES20.glAttachShader(historyProgramId, histVert)
+        GLES20.glAttachShader(historyProgramId, histFrag)
+        GLES20.glLinkProgram(historyProgramId)
+
+        val histLinkStatus = IntArray(1)
+        GLES20.glGetProgramiv(historyProgramId, GLES20.GL_LINK_STATUS, histLinkStatus, 0)
+        if (histLinkStatus[0] != GLES20.GL_TRUE) {
+            val error = GLES20.glGetProgramInfoLog(historyProgramId)
+            GLES20.glDeleteProgram(historyProgramId)
+            historyProgramId = 0
+            Log.w(TAG, "Failed to link temporal history program: $error")
+        } else {
+            historyAPositionLoc = GLES20.glGetAttribLocation(historyProgramId, "aPosition")
+            historyATextureCoordLoc = GLES20.glGetAttribLocation(historyProgramId, "aTextureCoord")
+            historyUSTMatrixLoc = GLES20.glGetUniformLocation(historyProgramId, "uSTMatrix")
+            historySTextureLoc = GLES20.glGetUniformLocation(historyProgramId, "sTexture")
+            historySPrevHistoryLoc = GLES20.glGetUniformLocation(historyProgramId, "sPrevHistory")
+            historyUIsoLoc = GLES20.glGetUniformLocation(historyProgramId, "uIso")
+            historyUResetHistoryLoc = GLES20.glGetUniformLocation(historyProgramId, "uResetHistory")
+            GLES20.glUseProgram(historyProgramId)
+            if (historySTextureLoc != -1) GLES20.glUniform1i(historySTextureLoc, 0)
+            if (historySPrevHistoryLoc != -1) GLES20.glUniform1i(historySPrevHistoryLoc, 1)
+        }
+        GLES20.glUseProgram(0)
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
         val blitVert = loadShader(GLES20.GL_VERTEX_SHADER, BLIT_VERTEX_SHADER_CODE)
@@ -1622,6 +1757,29 @@ void main() {
                 Log.d("PixelCineHDR", "GL frame rendered (mode=$currentColorMode, front=$isFrontCamera, sensorOri=$sensorOrientation, rot=$displayRotation, stMatrix=${texMatrix.joinToString(",") { "%.2f".format(it) }})")
             }
 
+            if (historyResetRequested) {
+                historyResetRequested = false
+                historyValid = false
+            }
+
+            // 2c. Half-res RGBA16F Ping-Pong Temporal Accumulation Pass (ISP: CINEMA when ISO > 200)
+            val temporalActive = isCinemaIspEnabled &&
+                lastKnownHardwareIso > 200 &&
+                historyProgramId != 0 &&
+                ensureHistoryFbos(maxOf(1, streamWidth / 2), maxOf(1, streamHeight / 2))
+
+            var historyUpdatedThisFrame = false
+            var useHistoryInMain = false
+            if (temporalActive) {
+                val writeIndex = 1 - historyReadIndex
+                val wasHistoryValid = historyValid
+                updateTemporalHistoryFbo(writeIndex, wasHistoryValid)
+                historyUpdatedThisFrame = true
+                useHistoryInMain = wasHistoryValid
+            } else {
+                historyValid = false
+            }
+
             // 3. Render pipeline: Single-pass 10-bit GL_RGB10_A2 FBO when recording & shaders match,
             // cutting fragment shading load by ~50% at 4K 60fps.
             EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_WIDTH, queryWidth, 0)
@@ -1653,9 +1811,13 @@ void main() {
                 val fboAspect = computeAspectMatrix(
                     fboAspectMatrix, streamWidth, streamHeight, fboWidth, fboHeight, Surface.ROTATION_90, 1.0f
                 )
+                computeLandscapeEncoderMatrix(identityMatrix, historyRotMatrix)
+                Matrix.multiplyMM(historyFinalMatrix, 0, historyRotMatrix, 0, fboAspect, 0)
                 drawQuad(
                     matrix = fboMatrix,
                     aspectMatrix = fboAspect,
+                    historyMatrix = historyFinalMatrix,
+                    useHistory = useHistoryInMain,
                     falseColor = 0,
                     lutPreset = effectiveEncoderLut
                 )
@@ -1696,9 +1858,13 @@ void main() {
                 val pAspect = computeAspectMatrix(
                     previewAspectMatrix, streamWidth, streamHeight, w, h, displayRotation, anamorphicScale
                 )
+                computePreviewMatrix(identityMatrix, displayRotation, isFrontCamera, historyRotMatrix)
+                Matrix.multiplyMM(historyFinalMatrix, 0, historyRotMatrix, 0, pAspect, 0)
                 drawQuad(
                     matrix = pMatrix,
                     aspectMatrix = pAspect,
+                    historyMatrix = historyFinalMatrix,
+                    useHistory = useHistoryInMain,
                     falseColor = if (isFalseColorEnabled) 1 else 0,
                     lutPreset = effectivePreviewLut
                 )
@@ -1729,9 +1895,13 @@ void main() {
                         val eAspect = computeAspectMatrix(
                             encoderAspectMatrix, streamWidth, streamHeight, encW, encH, Surface.ROTATION_90, 1.0f
                         )
+                        computeLandscapeEncoderMatrix(identityMatrix, historyRotMatrix)
+                        Matrix.multiplyMM(historyFinalMatrix, 0, historyRotMatrix, 0, eAspect, 0)
                         drawQuad(
                             matrix = eMatrix,
                             aspectMatrix = eAspect,
+                            historyMatrix = historyFinalMatrix,
+                            useHistory = useHistoryInMain,
                             falseColor = 0,
                             lutPreset = effectiveEncoderLut
                         )
@@ -1742,6 +1912,11 @@ void main() {
                     }
                 }
             }
+
+            if (historyUpdatedThisFrame) {
+                historyReadIndex = 1 - historyReadIndex
+                historyValid = true
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Error rendering GL frame", e)
         } finally {
@@ -1750,6 +1925,46 @@ void main() {
                 performanceHintSession?.reportActualWorkDuration(actualWorkNs)
             } catch (_: Throwable) {}
         }
+    }
+
+    private fun updateTemporalHistoryFbo(writeIndex: Int, wasHistoryValid: Boolean) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, historyFboIds[writeIndex])
+        GLES20.glViewport(0, 0, historyWidth, historyHeight)
+        if (isGles3) {
+            GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateFboAttachments, 0)
+        }
+
+        GLES20.glUseProgram(historyProgramId)
+        GLES20.glUniformMatrix4fv(historyUSTMatrixLoc, 1, false, texMatrix, 0)
+        GLES20.glUniform1i(historyUIsoLoc, lastKnownHardwareIso)
+        GLES20.glUniform1i(historyUResetHistoryLoc, if (wasHistoryValid) 0 else 1)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        if (historySTextureLoc != -1) {
+            GLES20.glUniform1i(historySTextureLoc, 0)
+        }
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, historyTexIds[historyReadIndex])
+        if (historySPrevHistoryLoc != -1) {
+            GLES20.glUniform1i(historySPrevHistoryLoc, 1)
+        }
+
+        GLES20.glEnableVertexAttribArray(historyAPositionLoc)
+        GLES20.glVertexAttribPointer(historyAPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        GLES20.glEnableVertexAttribArray(historyATextureCoordLoc)
+        GLES20.glVertexAttribPointer(historyATextureCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(historyAPositionLoc)
+        GLES20.glDisableVertexAttribArray(historyATextureCoordLoc)
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
     }
 
     private fun extractHistogram(w: Int, h: Int) {
@@ -1807,6 +2022,8 @@ void main() {
     private fun drawQuad(
         matrix: FloatArray,
         aspectMatrix: FloatArray,
+        historyMatrix: FloatArray = identityMatrix,
+        useHistory: Boolean = false,
         falseColor: Int = 0,
         lutPreset: Int = 0
     ) {
@@ -1814,6 +2031,9 @@ void main() {
 
         GLES20.glUniformMatrix4fv(uSTMatrixLoc, 1, false, matrix, 0)
         GLES20.glUniformMatrix4fv(uAspectMatrixLoc, 1, false, aspectMatrix, 0)
+        if (uHistoryMatrixLoc != -1) {
+            GLES20.glUniformMatrix4fv(uHistoryMatrixLoc, 1, false, historyMatrix, 0)
+        }
         GLES20.glUniform1i(uColorModeLoc, currentColorMode)
         if (uFalseColorLoc != -1) {
             GLES20.glUniform1i(uFalseColorLoc, falseColor)
@@ -1826,6 +2046,9 @@ void main() {
         }
         if (uCinemaIspLoc != -1) {
             GLES20.glUniform1i(uCinemaIspLoc, if (isCinemaIspEnabled) 1 else 0)
+        }
+        if (uUseHistoryLoc != -1) {
+            GLES20.glUniform1i(uUseHistoryLoc, if (useHistory) 1 else 0)
         }
         if (uIsoLoc != -1) {
             GLES20.glUniform1i(uIsoLoc, lastKnownHardwareIso)
@@ -1844,6 +2067,16 @@ void main() {
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        if (uSTextureLoc != -1) {
+            GLES20.glUniform1i(uSTextureLoc, 0)
+        }
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useHistory) historyTexIds[historyReadIndex] else 0)
+        if (uSHistoryTextureLoc != -1) {
+            GLES20.glUniform1i(uSHistoryTextureLoc, 1)
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
 
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
@@ -1855,6 +2088,12 @@ void main() {
 
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTextureCoordLoc)
+
+        if (useHistory) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        }
     }
 
     private fun drawBlitQuad(texId: Int, texMatrix: FloatArray) {
@@ -1988,6 +2227,92 @@ void main() {
         fboHeight = 0
     }
 
+    private fun ensureHistoryFbos(width: Int, height: Int): Boolean {
+        if (!isGles3 || !historyFboSupported || width <= 0 || height <= 0) return false
+        if (historyFboIds[0] != 0 && historyFboIds[1] != 0 &&
+            historyTexIds[0] != 0 && historyTexIds[1] != 0 &&
+            historyWidth == width && historyHeight == height
+        ) {
+            return true
+        }
+        destroyHistoryFbos()
+
+        GLES20.glGenTextures(2, historyTexIds, 0)
+        GLES20.glGenFramebuffers(2, historyFboIds, 0)
+
+        for (i in 0..1) {
+            val tex = historyTexIds[i]
+            val fbo = historyFboIds[i]
+            if (tex == 0 || fbo == 0) {
+                destroyHistoryFbos()
+                historyFboSupported = false
+                return false
+            }
+
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES30.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES30.GL_RGBA16F,
+                width,
+                height,
+                0,
+                GLES20.GL_RGBA,
+                GLES30.GL_HALF_FLOAT,
+                null
+            )
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER,
+                GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D,
+                tex,
+                0
+            )
+
+            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                Log.w(TAG, "RGBA16F temporal history FBO[$i] incomplete: status=0x${Integer.toHexString(status)}")
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+                destroyHistoryFbos()
+                historyFboSupported = false
+                return false
+            }
+        }
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        historyWidth = width
+        historyHeight = height
+        historyReadIndex = 0
+        historyValid = false
+        Log.i(TAG, "Created half-res RGBA16F ping-pong temporal history FBO pair (${width}x${height})")
+        return true
+    }
+
+    private fun destroyHistoryFbos() {
+        for (i in 0..1) {
+            if (historyFboIds[i] != 0) {
+                GLES20.glDeleteFramebuffers(1, intArrayOf(historyFboIds[i]), 0)
+                historyFboIds[i] = 0
+            }
+            if (historyTexIds[i] != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(historyTexIds[i]), 0)
+                historyTexIds[i] = 0
+            }
+        }
+        historyWidth = 0
+        historyHeight = 0
+        historyReadIndex = 0
+        historyValid = false
+    }
+
     private fun checkGlError(op: String) {
         val error = GLES20.glGetError()
         if (error != GLES20.GL_NO_ERROR) {
@@ -2047,6 +2372,7 @@ void main() {
                 destroyPreviewSurface()
                 destroyEncoderSurface()
                 destroyFbo()
+                destroyHistoryFbos()
 
                 if (dummyPbufferSurface != EGL14.EGL_NO_SURFACE) {
                     try {
@@ -2058,6 +2384,11 @@ void main() {
                 if (programId != 0) {
                     GLES20.glDeleteProgram(programId)
                     programId = 0
+                }
+
+                if (historyProgramId != 0) {
+                    GLES20.glDeleteProgram(historyProgramId)
+                    historyProgramId = 0
                 }
 
                 if (blitProgramId != 0) {

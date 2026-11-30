@@ -4,6 +4,14 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.2.0] — 2026-11-30
+
+### Motion-Adaptive Temporal History FBO + Color-Preserving Dark-Current Balancer (`HlgGlRenderer.kt`)
+- **Half-Res `RGBA16F` Ping-Pong Temporal History FBO:** Added a lightweight half-resolution (`width/2 × height/2`) `RGBA16F` ping-pong FBO pair in `HlgGlRenderer.kt` for `ISP: CINEMA` at `uIso > 200`, accumulating motion-adaptive linear RGB (`diff = length(currLinear - prevLinear) / max(yLin, 0.012)`, `alpha = mix(0.75, 0.0, smoothstep(0.16, 0.50, diff)) * smoothstep(200.0, 850.0, fIso)`) before `Rec.2020` / `HLG10` / `HDR10+` PQ / `PIXEL-LOG` / `REC.709` encoding—auto-resetting on frame 0, camera flip, or resolution switch for zero ghosting.
+- **Color-Preserving Dark-Current Pedestal Balancer:** Removed brightness-crushing black toes and monochrome `vec3(yLin)` desaturation; instead, for `yLin < 0.0055` at high ISO (`uIso > 500`), trims only excess single-channel dark-current spikes above `min(r, g, b)` (`vec3(minC) + excessChroma * mix(1.0, smoothstep(0.0005, 0.0055, yLin), isoFactor)`), preserving 100% shadow brightness and 100% dim-object color with zero red/magenta covered-lens tint.
+
+---
+
 ## [v2.1.12] — 2026-11-30
 
 ### Sweet-Spot Dark-Current Neutralizer + Soft Non-Crushing Toe (`HlgGlRenderer.kt`)
