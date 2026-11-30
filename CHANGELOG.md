@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.1.4] — 2026-11-30
+
+### 10-Texel Cinema Chroma Stripper & Deep-Shadow Tint Neutralizer (`HlgGlRenderer.kt`)
+- **Wide `10.0-Texel` + Inner `2.0-Texel` Edge-Aware Chroma (`Cb/Cr`) Stripper:** Expanded chroma filtering to sample `±10.0 texels` alongside `±2.0 texels` (weighted by luminance edge similarity so color edges never bleed) to eliminate multi-pixel `8–12px` red, green, and blue sensor color blotches.
+- **Deep-Shadow Chroma Neutralizer (`luma < 0.09`):** Smoothly attenuates `Cb/Cr` chroma toward neutral (`mix(cbcr, vec2(0.0), shadowNeutralWeight)`) in near-black shadows (scaled by `uIso`) to remove the reddish/magenta sensor pedestal tint.
+- **Edge-Preserving Flat-Shadow Luma Denoise + Crisp Detail:** Gently smooths low-gradient flat-shadow luma grain (`|gradY| < noiseThreshold && yCenter < 0.25`) with bilateral edge protection while boosting mid-frequency clarity on real structural edges (`|gradY| > noiseThreshold`).
+
+---
+
 ## [v2.1.3] — 2026-11-30
 
 ### Apple/iPad-Style Cinema ISP Shader (`HlgGlRenderer.kt`)

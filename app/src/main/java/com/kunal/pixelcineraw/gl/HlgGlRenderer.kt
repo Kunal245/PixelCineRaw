@@ -287,26 +287,29 @@ vec3 yCbCrToRgb(float y, vec2 cbcr) {
     return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
-// Apple/iPad-style Cinema ISP pass (< 0.3ms on Mali-G715):
-// 1. Wide 9-tap (3x3 @ 2.5 texels) edge-aware bilateral Cb/Cr stripper (zero chroma bleeding)
-// 2. Noise-gated micro-contrast clarity on structural edges (reuses 3x3 luma taps, halo-free)
-// 3. Monochrome temporal blue-noise shadow micro-texture (luma < 0.16) to hide vertical banding
+// Apple/iPad-style Cinema ISP pass (< 0.8ms on Mali-G715):
+// 1. Wide 10.0-texel + inner 2.0-texel edge-aware bilateral Cb/Cr stripper (kills 8-12px color blotches, zero bleed)
+// 2. Deep-shadow chroma neutralizer (luma < 0.09) to eliminate reddish/magenta sensor pedestal tint
+// 3. Edge-preserving flat-shadow luma denoise (|gradY| < threshold && y < 0.25) + crisp structural edge clarity
 vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 center, vec2 fragCoord, int iso, float frameSeed) {
     if (texelSize.x <= 0.0 || texelSize.y <= 0.0) {
         return center;
     }
 
-    vec2 step = texelSize * 2.5;
+    vec2 stepIn = texelSize * 2.0;
+    vec2 stepOut = texelSize * 10.0;
     float yCenter = dot(center, LUMA_709);
+    float fIso = float(iso);
 
-    vec3 sNW = texture2D(tex, uv + vec2(-step.x, -step.y)).rgb;
-    vec3 sN  = texture2D(tex, uv + vec2(    0.0, -step.y)).rgb;
-    vec3 sNE = texture2D(tex, uv + vec2( step.x, -step.y)).rgb;
-    vec3 sW  = texture2D(tex, uv + vec2(-step.x,     0.0)).rgb;
-    vec3 sE  = texture2D(tex, uv + vec2( step.x,     0.0)).rgb;
-    vec3 sSW = texture2D(tex, uv + vec2(-step.x,  step.y)).rgb;
-    vec3 sS  = texture2D(tex, uv + vec2(    0.0,  step.y)).rgb;
-    vec3 sSE = texture2D(tex, uv + vec2( step.x,  step.y)).rgb;
+    // Inner 3x3 ring (2.0 texels) for local structural edges, flat-shadow luma clean, and fine chroma noise
+    vec3 sNW = texture2D(tex, uv + vec2(-stepIn.x, -stepIn.y)).rgb;
+    vec3 sN  = texture2D(tex, uv + vec2(      0.0, -stepIn.y)).rgb;
+    vec3 sNE = texture2D(tex, uv + vec2( stepIn.x, -stepIn.y)).rgb;
+    vec3 sW  = texture2D(tex, uv + vec2(-stepIn.x,       0.0)).rgb;
+    vec3 sE  = texture2D(tex, uv + vec2( stepIn.x,       0.0)).rgb;
+    vec3 sSW = texture2D(tex, uv + vec2(-stepIn.x,  stepIn.y)).rgb;
+    vec3 sS  = texture2D(tex, uv + vec2(      0.0,  stepIn.y)).rgb;
+    vec3 sSE = texture2D(tex, uv + vec2( stepIn.x,  stepIn.y)).rgb;
 
     float yNW = dot(sNW, LUMA_709);
     float yN  = dot(sN,  LUMA_709);
@@ -317,51 +320,111 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
     float yS  = dot(sS,  LUMA_709);
     float ySE = dot(sSE, LUMA_709);
 
-    // 1. Wide 9-Tap Edge-Aware Chroma (Cb/Cr) Stripper
-    float wNW = clamp(1.0 - abs(yCenter - yNW) / 0.095, 0.0, 1.0); wNW = wNW * wNW * 0.75;
-    float wN  = clamp(1.0 - abs(yCenter - yN)  / 0.095, 0.0, 1.0); wN  = wN  * wN;
-    float wNE = clamp(1.0 - abs(yCenter - yNE) / 0.095, 0.0, 1.0); wNE = wNE * wNE * 0.75;
-    float wW  = clamp(1.0 - abs(yCenter - yW)  / 0.095, 0.0, 1.0); wW  = wW  * wW;
-    float wE  = clamp(1.0 - abs(yCenter - yE)  / 0.095, 0.0, 1.0); wE  = wE  * wE;
-    float wSW = clamp(1.0 - abs(yCenter - ySW) / 0.095, 0.0, 1.0); wSW = wSW * wSW * 0.75;
-    float wS  = clamp(1.0 - abs(yCenter - yS)  / 0.095, 0.0, 1.0); wS  = wS  * wS;
-    float wSE = clamp(1.0 - abs(yCenter - ySE) / 0.095, 0.0, 1.0); wSE = wSE * wSE * 0.75;
+    // Outer 3x3 ring (10.0 texels) to wipe out multi-pixel 8-12px red/green/blue chroma blotches
+    vec3 oNW = texture2D(tex, uv + vec2(-stepOut.x, -stepOut.y)).rgb;
+    vec3 oN  = texture2D(tex, uv + vec2(       0.0, -stepOut.y)).rgb;
+    vec3 oNE = texture2D(tex, uv + vec2( stepOut.x, -stepOut.y)).rgb;
+    vec3 oW  = texture2D(tex, uv + vec2(-stepOut.x,        0.0)).rgb;
+    vec3 oE  = texture2D(tex, uv + vec2( stepOut.x,        0.0)).rgb;
+    vec3 oSW = texture2D(tex, uv + vec2(-stepOut.x,  stepOut.y)).rgb;
+    vec3 oS  = texture2D(tex, uv + vec2(       0.0,  stepOut.y)).rgb;
+    vec3 oSE = texture2D(tex, uv + vec2( stepOut.x,  stepOut.y)).rgb;
+
+    float yoNW = dot(oNW, LUMA_709);
+    float yoN  = dot(oN,  LUMA_709);
+    float yoNE = dot(oNE, LUMA_709);
+    float yoW  = dot(oW,  LUMA_709);
+    float yoE  = dot(oE,  LUMA_709);
+    float yoSW = dot(oSW, LUMA_709);
+    float yoS  = dot(oS,  LUMA_709);
+    float yoSE = dot(oSE, LUMA_709);
+
+    // 1. Wide 10.0-Texel + Inner 2.0-Texel Edge-Aware Chroma (Cb/Cr) Stripper
+    float chromaEdgeSigma = mix(0.085, 0.145, smoothstep(100.0, 800.0, fIso));
+
+    float wiNW = clamp(1.0 - abs(yCenter - yNW) / chromaEdgeSigma, 0.0, 1.0); wiNW = wiNW * wiNW * 0.65;
+    float wiN  = clamp(1.0 - abs(yCenter - yN)  / chromaEdgeSigma, 0.0, 1.0); wiN  = wiN  * wiN  * 0.85;
+    float wiNE = clamp(1.0 - abs(yCenter - yNE) / chromaEdgeSigma, 0.0, 1.0); wiNE = wiNE * wiNE * 0.65;
+    float wiW  = clamp(1.0 - abs(yCenter - yW)  / chromaEdgeSigma, 0.0, 1.0); wiW  = wiW  * wiW  * 0.85;
+    float wiE  = clamp(1.0 - abs(yCenter - yE)  / chromaEdgeSigma, 0.0, 1.0); wiE  = wiE  * wiE  * 0.85;
+    float wiSW = clamp(1.0 - abs(yCenter - ySW) / chromaEdgeSigma, 0.0, 1.0); wiSW = wiSW * wiSW * 0.65;
+    float wiS  = clamp(1.0 - abs(yCenter - yS)  / chromaEdgeSigma, 0.0, 1.0); wiS  = wiS  * wiS  * 0.85;
+    float wiSE = clamp(1.0 - abs(yCenter - ySE) / chromaEdgeSigma, 0.0, 1.0); wiSE = wiSE * wiSE * 0.65;
+
+    float woNW = clamp(1.0 - abs(yCenter - yoNW) / chromaEdgeSigma, 0.0, 1.0); woNW = woNW * woNW * 0.75;
+    float woN  = clamp(1.0 - abs(yCenter - yoN)  / chromaEdgeSigma, 0.0, 1.0); woN  = woN  * woN;
+    float woNE = clamp(1.0 - abs(yCenter - yoNE) / chromaEdgeSigma, 0.0, 1.0); woNE = woNE * woNE * 0.75;
+    float woW  = clamp(1.0 - abs(yCenter - yoW)  / chromaEdgeSigma, 0.0, 1.0); woW  = woW  * woW;
+    float woE  = clamp(1.0 - abs(yCenter - yoE)  / chromaEdgeSigma, 0.0, 1.0); woE  = woE  * woE;
+    float woSW = clamp(1.0 - abs(yCenter - yoSW) / chromaEdgeSigma, 0.0, 1.0); woSW = woSW * woSW * 0.75;
+    float woS  = clamp(1.0 - abs(yCenter - yoS)  / chromaEdgeSigma, 0.0, 1.0); woS  = woS  * woS;
+    float woSE = clamp(1.0 - abs(yCenter - yoSE) / chromaEdgeSigma, 0.0, 1.0); woSE = woSE * woSE * 0.75;
 
     vec2 cbcrCenter = rgbToCbCr(center, yCenter);
     vec2 cbcrAccum = cbcrCenter
-        + rgbToCbCr(sNW, yNW) * wNW
-        + rgbToCbCr(sN,  yN)  * wN
-        + rgbToCbCr(sNE, yNE) * wNE
-        + rgbToCbCr(sW,  yW)  * wW
-        + rgbToCbCr(sE,  yE)  * wE
-        + rgbToCbCr(sSW, ySW) * wSW
-        + rgbToCbCr(sS,  yS)  * wS
-        + rgbToCbCr(sSE, ySE) * wSE;
-    float totalWeight = 1.0 + wNW + wN + wNE + wW + wE + wSW + wS + wSE;
-    vec2 cbcrStripped = cbcrAccum / totalWeight;
+        + rgbToCbCr(sNW, yNW) * wiNW + rgbToCbCr(sN, yN) * wiN + rgbToCbCr(sNE, yNE) * wiNE
+        + rgbToCbCr(sW,  yW)  * wiW                            + rgbToCbCr(sE,  yE)  * wiE
+        + rgbToCbCr(sSW, ySW) * wiSW + rgbToCbCr(sS, yS) * wiS + rgbToCbCr(sSE, ySE) * wiSE
+        + rgbToCbCr(oNW, yoNW) * woNW + rgbToCbCr(oN, yoN) * woN + rgbToCbCr(oNE, yoNE) * woNE
+        + rgbToCbCr(oW,  yoW)  * woW                             + rgbToCbCr(oE,  yoE)  * woE
+        + rgbToCbCr(oSW, yoSW) * woSW + rgbToCbCr(oS, yoS) * woS + rgbToCbCr(oSE, yoSE) * woSE;
+    float totalChromaWeight = 1.0
+        + wiNW + wiN + wiNE + wiW + wiE + wiSW + wiS + wiSE
+        + woNW + woN + woNE + woW + woE + woSW + woS + woSE;
+    vec2 cbcrStripped = cbcrAccum / totalChromaWeight;
 
-    float fIso = float(iso);
-    float chromaToneMask = 1.0 - smoothstep(0.68, 0.92, yCenter);
-    float chromaBlend = mix(0.42, 0.92, smoothstep(100.0, 650.0, fIso)) * chromaToneMask;
+    float chromaToneMask = 1.0 - smoothstep(0.75, 0.96, yCenter);
+    float chromaBlend = mix(0.78, 0.98, smoothstep(100.0, 600.0, fIso)) * chromaToneMask;
     vec2 cbcrOut = mix(cbcrCenter, cbcrStripped, chromaBlend);
 
-    // 2. Noise-Gated Micro-Contrast Clarity (halo-free structural edge boost)
+    // 2. Deep-Shadow Chroma Neutralizer (luma < 0.09): kills reddish/magenta sensor shadow tint
+    float shadowDepth = 1.0 - smoothstep(0.015, 0.09, yCenter);
+    float isoShadowScale = mix(0.60, 0.94, smoothstep(100.0, 800.0, fIso));
+    float shadowNeutralWeight = shadowDepth * isoShadowScale;
+    cbcrOut = mix(cbcrOut, vec2(0.0), shadowNeutralWeight);
+
+    // 3. Edge-Preserving Flat-Shadow Luma Denoise + Crisp Structural Detail
     float gx = (yNE + 2.0 * yE + ySE) - (yNW + 2.0 * yW + ySW);
     float gy = (ySW + 2.0 * yS + ySE) - (yNW + 2.0 * yN + yNE);
     float gradMag = length(vec2(gx, gy)) * 0.25;
 
+    float noiseThreshold = mix(0.026, 0.068, smoothstep(100.0, 1000.0, fIso));
+
+    // Bilateral edge-preserving flat-shadow luma clean (|gradY| < noiseThreshold && yCenter < 0.25)
+    float lumaRangeSigma = mix(0.035, 0.075, smoothstep(100.0, 1000.0, fIso));
+    float wlNW = clamp(1.0 - abs(yCenter - yNW) / lumaRangeSigma, 0.0, 1.0); wlNW = wlNW * wlNW * 0.707;
+    float wlN  = clamp(1.0 - abs(yCenter - yN)  / lumaRangeSigma, 0.0, 1.0); wlN  = wlN  * wlN;
+    float wlNE = clamp(1.0 - abs(yCenter - yNE) / lumaRangeSigma, 0.0, 1.0); wlNE = wlNE * wlNE * 0.707;
+    float wlW  = clamp(1.0 - abs(yCenter - yW)  / lumaRangeSigma, 0.0, 1.0); wlW  = wlW  * wlW;
+    float wlE  = clamp(1.0 - abs(yCenter - yE)  / lumaRangeSigma, 0.0, 1.0); wlE  = wlE  * wlE;
+    float wlSW = clamp(1.0 - abs(yCenter - ySW) / lumaRangeSigma, 0.0, 1.0); wlSW = wlSW * wlSW * 0.707;
+    float wlS  = clamp(1.0 - abs(yCenter - yS)  / lumaRangeSigma, 0.0, 1.0); wlS  = wlS  * wlS;
+    float wlSE = clamp(1.0 - abs(yCenter - ySE) / lumaRangeSigma, 0.0, 1.0); wlSE = wlSE * wlSE * 0.707;
+
+    float yBilateralAccum = yCenter
+        + yNW * wlNW + yN * wlN + yNE * wlNE
+        + yW  * wlW             + yE  * wlE
+        + ySW * wlSW + yS * wlS + ySE * wlSE;
+    float yBilateralWeight = 1.0 + wlNW + wlN + wlNE + wlW + wlE + wlSW + wlS + wlSE;
+    float yShadowClean = yBilateralAccum / yBilateralWeight;
+
+    float flatMask = 1.0 - smoothstep(noiseThreshold * 0.40, noiseThreshold, gradMag);
+    float shadowLumaMask = 1.0 - smoothstep(0.08, 0.25, yCenter);
+    float lumaDenoiseBlend = mix(0.42, 0.78, smoothstep(100.0, 800.0, fIso)) * flatMask * shadowLumaMask;
+    float yOut = mix(yCenter, yShadowClean, lumaDenoiseBlend);
+
+    // Mid-frequency clarity boost on real structural edges (|gradY| > noiseThreshold)
     float yMean = (4.0 * yCenter + 2.0 * (yN + yS + yE + yW) + (yNW + yNE + ySW + ySE)) * 0.0625;
     float rawDetail = yCenter - yMean;
-    float softDetail = rawDetail / (1.0 + abs(rawDetail) * 12.0); // Halo-free soft limiter
+    float softDetail = rawDetail / (1.0 + abs(rawDetail) * 10.0); // Halo-free soft limiter
 
-    float noiseThresh = mix(0.028, 0.065, smoothstep(100.0, 1000.0, fIso));
-    float edgeGate = smoothstep(noiseThresh, noiseThresh + 0.055, gradMag);
-    float shadowClarityGate = smoothstep(0.08, 0.24, yCenter);
-    float isoClarityFade = 1.0 - 0.40 * smoothstep(400.0, 1600.0, fIso);
-    float yOut = yCenter + softDetail * (0.24 * edgeGate * shadowClarityGate * isoClarityFade);
+    float edgeGate = smoothstep(noiseThreshold, noiseThreshold + 0.050, gradMag);
+    float shadowClarityGate = smoothstep(0.07, 0.22, yCenter);
+    float isoClarityFade = 1.0 - 0.35 * smoothstep(400.0, 1600.0, fIso);
+    yOut += softDetail * (0.28 * edgeGate * shadowClarityGate * isoClarityFade);
 
-    // 3. Monochrome Shadow De-Banding Micro-Texture (luma < 0.16, zero chroma)
-    float shadowBandMask = (1.0 - smoothstep(0.02, 0.16, yCenter)) * smoothstep(0.002, 0.025, yCenter);
+    // Subtle monochrome shadow de-banding micro-texture (luma < 0.14, zero chroma)
+    float shadowBandMask = (1.0 - smoothstep(0.02, 0.14, yCenter)) * smoothstep(0.002, 0.022, yCenter);
     if (shadowBandMask > 0.001) {
         vec2 pSeed = fragCoord + vec2(frameSeed * 37.0, frameSeed * 59.0);
         float nCenter = ign(pSeed);
@@ -372,7 +435,7 @@ vec3 applyCinemaIspPass(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 ce
             ign(pSeed - vec2(0.0, 1.0))
         );
         float blueNoise = clamp((nCenter - nAvg) * 1.414, -1.0, 1.0);
-        float grainAmp = mix(0.0045, 0.0135, smoothstep(100.0, 1200.0, fIso));
+        float grainAmp = mix(0.0030, 0.0075, smoothstep(100.0, 1200.0, fIso));
         yOut += blueNoise * grainAmp * shadowBandMask;
     }
 

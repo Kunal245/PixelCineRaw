@@ -107,6 +107,7 @@ jobs:
             echo ""
             echo "## 🚀 Release Highlights"
             echo ""
+            echo "- **v2.1.4 — 10-Texel Cinema Chroma Stripper & Shadow Tint Neutralizer:** Added wide \`±10.0\`-texel + inner \`±2.0\`-texel edge-aware \`Cb/Cr\` chroma stripper, near-black shadow chroma neutralizer (\`luma < 0.09\`) to remove reddish/magenta sensor tint, and edge-preserving flat-shadow luma denoise with structural edge clarity."
             echo "- **v2.1.3 — Apple-Style Cinema ISP Shader:** Added wide 9-tap (\`2.5\`-texel \`3×3\`) edge-aware \`Cb/Cr\` chroma stripper, monochrome temporal blue-noise shadow de-banding micro-texture (\`luma < 0.16\`), and noise-gated halo-free edge clarity in \`ISP: CINEMA\` while keeping Tensor G4 hardware \`EDGE_MODE_OFF\` + \`NOISE_REDUCTION_MODE_OFF\`."
             echo "- **v2.1.2 — Optical Luma Sharpness + GPU Chroma-Only Denoise:** Switched \`ISP: CINEMA\` hardware ISP to \`EDGE_MODE_OFF\` + \`NOISE_REDUCTION_MODE_OFF\` (retaining \`HIGH_QUALITY\` shading/aberration/hot-pixel)."
             echo "- **v2.1.1 — Consistent Hybrid Cinema ISP:** Eliminated mid-shot \`NOISE_REDUCTION_MODE\` switching in \`ISP: CINEMA\` and added smooth ISO-scaled shader blending."
