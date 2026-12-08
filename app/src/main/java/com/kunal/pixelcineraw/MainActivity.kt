@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
         // Keep OLED screen awake during filming
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        cinemaViewModel.cameraController.setDisplayRotation(currentDisplayRotation())
         startOrientationListener()
 
         val initialState = cinemaViewModel.state.value
@@ -151,23 +152,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private var orientationEventListener: android.view.OrientationEventListener? = null
+    private var lastDispatchedRotation: Int = -1
+
+    private fun currentDisplayRotation(configOrientation: Int = resources.configuration.orientation): Int {
+        val rawRot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                display?.rotation
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.rotation
+        }
+        val isPort = configOrientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        return when {
+            rawRot != null -> when {
+                isPort && rawRot != Surface.ROTATION_0 && rawRot != Surface.ROTATION_180 -> Surface.ROTATION_0
+                !isPort && rawRot != Surface.ROTATION_90 && rawRot != Surface.ROTATION_270 -> Surface.ROTATION_90
+                else -> rawRot
+            }
+            isPort -> Surface.ROTATION_0
+            else -> Surface.ROTATION_90
+        }
+    }
+
+    private fun dispatchDisplayRotation(configOrientation: Int = resources.configuration.orientation, force: Boolean = false) {
+        val rotation = currentDisplayRotation(configOrientation)
+        if (force || rotation != lastDispatchedRotation) {
+            lastDispatchedRotation = rotation
+            cinemaViewModel.cameraController.setDisplayRotation(rotation)
+        }
+    }
 
     private fun startOrientationListener() {
         orientationEventListener = object : android.view.OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
-                val isPort = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
-                val rotation = if (isPort) {
-                    android.view.Surface.ROTATION_0
-                } else {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                        try { display?.rotation ?: android.view.Surface.ROTATION_90 } catch (_: Exception) { android.view.Surface.ROTATION_90 }
-                    } else {
-                        @Suppress("DEPRECATION")
-                        windowManager.defaultDisplay.rotation
-                    }
-                }
-                cinemaViewModel.cameraController.setDisplayRotation(rotation)
+                dispatchDisplayRotation()
             }
         }.apply {
             if (canDetectOrientation()) enable()
@@ -179,22 +201,12 @@ class MainActivity : ComponentActivity() {
         val isHdr = cinemaViewModel.state.value.colorProfile == ColorProfile.HLG_10BIT ||
                 cinemaViewModel.state.value.colorProfile == ColorProfile.HDR10_PLUS
         window.colorMode = if (isHdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
-        val isPort = newConfig.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
-        val rotation = if (isPort) {
-            android.view.Surface.ROTATION_0
-        } else {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                try { display?.rotation ?: android.view.Surface.ROTATION_90 } catch (_: Exception) { android.view.Surface.ROTATION_90 }
-            } else {
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay.rotation
-            }
-        }
-        cinemaViewModel.cameraController.setDisplayRotation(rotation)
+        dispatchDisplayRotation(newConfig.orientation, force = true)
     }
 
     override fun onResume() {
         super.onResume()
+        dispatchDisplayRotation(force = true)
         orientationEventListener?.enable()
     }
 

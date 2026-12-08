@@ -42,19 +42,25 @@ fun MonitoringOverlays(
     modifier: Modifier = Modifier
 ) {
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
-    val isPortrait = configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
-    val vRes = state.videoResolution
-    val frameW = if (isPortrait) minOf(vRes.width, vRes.height).coerceAtLeast(1) else maxOf(vRes.width, vRes.height).coerceAtLeast(1)
-    val frameH = if (isPortrait) maxOf(vRes.width, vRes.height).coerceAtLeast(1) else minOf(vRes.width, vRes.height).coerceAtLeast(1)
-    val captureAspect = frameW.toFloat() / frameH.toFloat()
 
-    Box(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isPortrait = if (constraints.maxWidth != constraints.maxHeight) {
+            constraints.maxHeight > constraints.maxWidth
+        } else {
+            configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        }
+        val vRes = state.videoResolution
+        val frameW = if (isPortrait) minOf(vRes.width, vRes.height).coerceAtLeast(1) else maxOf(vRes.width, vRes.height).coerceAtLeast(1)
+        val frameH = if (isPortrait) maxOf(vRes.width, vRes.height).coerceAtLeast(1) else minOf(vRes.width, vRes.height).coerceAtLeast(1)
+        val captureAspect = frameW.toFloat() / frameH.toFloat()
+        val containerAspect = constraints.maxWidth.toFloat().coerceAtLeast(1f) / constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val matchHeightFirst = containerAspect > captureAspect
 
         // Framing & Exposure Overlays fitted accurately to the active capture aspect ratio
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
-                .aspectRatio(captureAspect)
+                .aspectRatio(captureAspect, matchHeightConstraintsFirst = matchHeightFirst)
         ) {
             // 1. Frame Guides (CinemaScope 2.39:1, 16:9, 4:3)
             if (state.frameGuide != FrameGuide.NONE) {
@@ -96,7 +102,7 @@ fun MonitoringOverlays(
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .displayCutoutPadding()
-                    .padding(top = if (isPortrait) 56.dp else 14.dp, end = 14.dp)
+                    .padding(top = if (isPortrait) 56.dp else 12.dp, end = if (isPortrait) 14.dp else 132.dp)
             )
         }
 

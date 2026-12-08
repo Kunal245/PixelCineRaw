@@ -35,6 +35,8 @@ data class CameraSensorSpec(
     val videoSizes: List<Size>,
     val supportedNoiseReductionModes: IntArray = intArrayOf(),
     val supportedEdgeModes: IntArray = intArrayOf(),
+    val supportedTonemapModes: IntArray = intArrayOf(),
+    val maxTonemapCurvePoints: Int = 0,
     val isUltraWide: Boolean,
     val isMainWide: Boolean,
     val isLogicalMultiCamera: Boolean = false,

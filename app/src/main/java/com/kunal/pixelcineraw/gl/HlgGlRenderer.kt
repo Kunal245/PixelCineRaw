@@ -140,6 +140,7 @@ uniform int uMaxIso;     // Active physical sensor SENSOR_MAX_ANALOG_SENSITIVITY
 uniform float uFrameSeed; // Temporal phase seed in [0, 1)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
+uniform int uHardwareFlatTonemap; // 0 = off, 1 = 32-pt hardware log TonemapCurve active
 varying vec2 vTextureCoord;
 
 // Rec.709 to Rec.2020 3x3 color conversion matrix (column-major in GLSL)
@@ -344,12 +345,13 @@ vec3 applyTriangularIgnDither(vec3 color, vec2 fragCoord, float amp) {
 const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
 
 // Lightweight Single-Tap Cinema ISP pass (0 extra texture fetches, zero ping-pong FBOs):
-// Preserves 100% optical sharpness & natural shadow colors (> 0.028) while neutralizing pitch-black dark current (< 0.028).
+// Preserves 100% optical sharpness & natural shadow colors (> 0.028, or > 0.055 under hardware log curve) while neutralizing pitch-black dark current.
 vec3 applyCinemaIspPass(
     vec3 center,
     int iso,
     int maxIso,
     int inputMode,
+    int hwFlatTonemap,
     out float yLocalOut
 ) {
     vec3 lumaW = (inputMode > 0) ? LUMA_2020 : LUMA_709;
@@ -359,7 +361,9 @@ vec3 applyCinemaIspPass(
     float fIso = float(iso);
     float isoNorm = fIso / max(float(maxIso), 800.0);
     float isoFactor = smoothstep(0.30, 0.75, isoNorm);
-    float subFloorNeutral = (1.0 - smoothstep(0.008, 0.028, yCenter)) * isoFactor;
+    float floorLow = (hwFlatTonemap == 1) ? 0.015 : 0.008;
+    float floorHigh = (hwFlatTonemap == 1) ? 0.055 : 0.028;
+    float subFloorNeutral = (1.0 - smoothstep(floorLow, floorHigh, yCenter)) * isoFactor;
     return mix(center, vec3(yCenter), subFloorNeutral);
 }
 
@@ -377,13 +381,58 @@ vec3 applyFilmicHighlightRollOff(vec3 color) {
     return color;
 }
 
-vec3 decodeInputToLinearBt2020(vec3 color, int inputMode, int targetIsPq, int iso, int maxIso, float expTrim) {
+// Inverse & Forward 32-point Hardware Log TonemapCurve (ln(1.0 + 3.8 * x^0.68) / ln(4.8))
+vec3 invertHardwareLogTonemap(vec3 logRgb) {
+    vec3 c = clamp(logRgb, 0.0, 1.0);
+    vec3 linPow = max(vec3(0.0), (exp(c * 1.5686159) - 1.0) / 3.8);
+    return pow(linPow, vec3(1.4705882));
+}
+
+float invertHardwareLogTonemapScalar(float logY) {
+    float c = clamp(logY, 0.0, 1.0);
+    float linPow = max(0.0, (exp(c * 1.5686159) - 1.0) / 3.8);
+    return pow(linPow, 1.4705882);
+}
+
+vec3 encodeHardwareLogTonemap(vec3 linRgb) {
+    vec3 c = clamp(linRgb, 0.0, 1.0);
+    return log(1.0 + 3.8 * pow(c, vec3(0.68))) / 1.5686159;
+}
+
+// Filmic HDR S-Curve mapping ~4.0x wide-latitude linear Rec.2020 light cleanly into 1000-nit HDR
+// Anchors 0.000 true black toe, preserves crisp midtone contrast, and compresses 4.0 -> ~1.077 before PQ/HLG soft-knee
+vec3 applyTonemapFilmicHdrSCurve(vec3 rec2020) {
+    float y = dot(rec2020, LUMA_2020);
+    if (y <= 1e-6) {
+        return vec3(0.0);
+    }
+    float yS = (y * (0.26 + 0.38 * y)) / (0.85 + 0.32 * y + 0.28 * y * y);
+    return max(vec3(0.0), rec2020 * (yS / y));
+}
+
+float applyTonemapFilmicHdrSCurveScalar(float y) {
+    if (y <= 1e-6) {
+        return 0.0;
+    }
+    return (y * (0.26 + 0.38 * y)) / (0.85 + 0.32 * y + 0.28 * y * y);
+}
+
+vec3 decodeInputToLinearBt2020(vec3 color, int inputMode, int targetIsPq, int iso, int maxIso, float expTrim, int hwFlatTonemap) {
     if (inputMode == 1) {
         // Native 10-bit Camera2 BT.2020 HLG10 input (no pow(2.2), no REC709_TO_REC2020, no +1 EV SDR hack)
         return decodeHlgToLinear2020(color, targetIsPq) * expTrim;
     } else if (inputMode == 2) {
         // Native 10-bit Camera2 BT.2020 PQ input (no pow(2.2), no REC709_TO_REC2020, no +1 EV SDR hack)
         return decodePqToLinear2020(color) * expTrim;
+    } else if (hwFlatTonemap == 1) {
+        // 32-point Hardware Log TonemapCurve active: invert log curve -> ~4.0x wide-latitude linear Rec.2020 -> Filmic HDR S-Curve
+        vec3 linearRgb = invertHardwareLogTonemap(color);
+        float isoNormLin = float(iso) / max(float(maxIso), 800.0);
+        float isoFactorLin = smoothstep(0.30, 0.75, isoNormLin);
+        linearRgb = max(vec3(0.0), linearRgb - vec3(0.00012 * isoFactorLin));
+        linearRgb *= expTrim * 4.0;
+        vec3 rec2020 = max(vec3(0.0), REC709_TO_REC2020 * linearRgb);
+        return applyTonemapFilmicHdrSCurve(rec2020);
     } else {
         // Standard 8-bit Rec.709 input: linearize -> high-ISO black pedestal settle -> +1.0 EV recovery -> Rec.2020
         vec3 linearRgb = pow(max(vec3(0.0), color), vec3(2.2));
@@ -399,8 +448,8 @@ vec3 decodeInputToLinearBt2020(vec3 color, int inputMode, int targetIsPq, int is
     }
 }
 
-// Converts scalar local luma (from center + 4 diagonal taps) into linear Rec.2020 luminance (0 extra fetches)
-float decodeScalarLumaToLinearBt2020(float yIn, int inputMode, int targetIsPq, float expTrim) {
+// Converts scalar local luma into linear Rec.2020 luminance (0 extra fetches)
+float decodeScalarLumaToLinearBt2020(float yIn, int inputMode, int targetIsPq, float expTrim, int hwFlatTonemap) {
     if (inputMode == 1) {
         float scene = hlgInvOetfScalar(yIn);
         if (targetIsPq == 1) {
@@ -414,6 +463,9 @@ float decodeScalarLumaToLinearBt2020(float yIn, int inputMode, int targetIsPq, f
         float den = max(c2 - c3 * Vm, 1e-6);
         float L = pow(num / den, 1.0 / m1);
         return mix(0.0, L * 10.0, step(1e-6, V)) * expTrim;
+    } else if (hwFlatTonemap == 1) {
+        float yLin = invertHardwareLogTonemapScalar(yIn) * expTrim * 4.0;
+        return applyTonemapFilmicHdrSCurveScalar(yLin);
     } else {
         float yLin = pow(max(0.0, yIn), 2.2) * expTrim * 2.0;
         float safeY = max(yLin, 1e-5);
@@ -582,6 +634,7 @@ void main() {
             uIso,
             uMaxIso,
             uInputRangeMode,
+            uHardwareFlatTonemap,
             yLocalInput
         );
         hasLocalLuma = 1;
@@ -601,7 +654,7 @@ void main() {
         return;
     }
 
-    if (uCinemaIsp == 1 && uInputRangeMode == 0 && (uColorMode == 0 || uColorMode == 1)) {
+    if (uCinemaIsp == 1 && uInputRangeMode == 0 && uHardwareFlatTonemap == 0 && (uColorMode == 0 || uColorMode == 1)) {
         float lumaCheck = dot(color, vec3(0.2126, 0.7152, 0.0722));
         if (lumaCheck > 0.78) {
             color = applyFilmicHighlightRollOff(color);
@@ -610,10 +663,10 @@ void main() {
 
     if (uColorMode == 2) {
         // HLG / BT.2020 Mode: decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> Soft-Knee -> HLG OETF -> 10-bit dither
-        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim);
+        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim, uHardwareFlatTonemap);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
-                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, uExposureTrim)
+                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, uExposureTrim, uHardwareFlatTonemap)
                 : dot(rec2020, LUMA_2020);
             rec2020 = applyAdaptiveShadowHighlightLatitude(rec2020, yLocal);
             rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
@@ -625,10 +678,10 @@ void main() {
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
         // HDR10+ (SMPTE ST.2084 PQ): decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> 800->1000 nit Soft-Knee -> PQ OETF -> 10-bit dither
-        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, uExposureTrim);
+        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, uExposureTrim, uHardwareFlatTonemap);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
-                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 1, uExposureTrim)
+                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 1, uExposureTrim, uHardwareFlatTonemap)
                 : dot(rec2020, LUMA_2020);
             rec2020 = applyAdaptiveShadowHighlightLatitude(rec2020, yLocal);
             rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
@@ -640,45 +693,59 @@ void main() {
         gl_FragColor = vec4(pqRgb, 1.0);
     } else if (uColorMode == 1) {
         // PIXEL-LOG (uColorMode == 1)
-        vec3 logIn = color;
-        if (uInputRangeMode > 0) {
-            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, 1.0);
+        if (uInputRangeMode == 0 && uHardwareFlatTonemap == 1) {
+            vec3 lin709 = invertHardwareLogTonemap(color) * uExposureTrim;
             if (uCinemaIsp == 1) {
-                float yLocal = (hasLocalLuma == 1)
-                    ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, 1.0)
-                    : dot(lin2020, LUMA_2020);
-                lin2020 = applyAdaptiveShadowHighlightLatitude(lin2020, yLocal);
+                vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
                 lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                 lin2020 = applyCinemaColorScience(lin2020);
+                lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
             }
-            vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
-            logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
-        } else if (uCinemaIsp == 1) {
-            vec3 lin709 = pow(max(vec3(0.0), color), vec3(2.2));
-            vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
-            lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
-            lin2020 = applyCinemaColorScience(lin2020);
-            lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
-            logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+            vec3 flatLog = clamp(encodeHardwareLogTonemap(lin709), 0.0, 1.0);
+            vec3 dithered = clamp(applyTriangularIgnDither(flatLog, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
+            gl_FragColor = vec4(dithered, 1.0);
+        } else {
+            vec3 logIn = color;
+            if (uInputRangeMode > 0) {
+                vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, 1.0, 0);
+                if (uCinemaIsp == 1) {
+                    float yLocal = (hasLocalLuma == 1)
+                        ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, 1.0, 0)
+                        : dot(lin2020, LUMA_2020);
+                    lin2020 = applyAdaptiveShadowHighlightLatitude(lin2020, yLocal);
+                    lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
+                    lin2020 = applyCinemaColorScience(lin2020);
+                }
+                vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+                logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+            } else if (uCinemaIsp == 1) {
+                vec3 lin709 = pow(max(vec3(0.0), color), vec3(2.2));
+                vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
+                lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
+                lin2020 = applyCinemaColorScience(lin2020);
+                lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+                logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+            }
+            vec3 linearRgb = logIn * uExposureTrim * 2.0;
+            float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+            float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
+            linearRgb *= (compressedLuma / luma);
+            vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
+            gl_FragColor = vec4(dithered, 1.0);
         }
-        vec3 linearRgb = logIn * uExposureTrim * 2.0;
-        float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
-        float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
-        linearRgb *= (compressedLuma / luma);
-        vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
-        gl_FragColor = vec4(dithered, 1.0);
     } else {
         // REC.709 (uColorMode == 0)
         vec3 trimmed = color * uExposureTrim;
-        if (uInputRangeMode > 0) {
-            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim);
+        if (uInputRangeMode > 0 || uHardwareFlatTonemap == 1) {
+            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim, uHardwareFlatTonemap);
             if (uCinemaIsp == 1) {
                 lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                 lin2020 = applyCinemaColorScience(lin2020);
             }
             vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
             float l709 = max(dot(lin709, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
-            vec3 tm709 = lin709 * ((l709 / (1.0 + l709)) / l709);
+            float shoulder = (uHardwareFlatTonemap == 1) ? 0.35 : 1.0;
+            vec3 tm709 = lin709 * ((l709 / (1.0 + l709 * shoulder)) / l709);
             trimmed = pow(clamp(tm709, 0.0, 1.0), vec3(1.0 / 2.2));
         } else if (uCinemaIsp == 1) {
             vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2));
@@ -748,6 +815,7 @@ void main() {
     private var uMaxIsoLoc: Int = -1
     private var uFrameSeedLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
+    private var uHardwareFlatTonemapLoc: Int = -1
     private var frameNoiseCounter: Int = 0
     private var currentFrameSeed: Float = 0.0f
 
@@ -905,6 +973,14 @@ void main() {
         isCinemaIspEnabled = enabled
     }
 
+    @Volatile
+    var isHardwareFlatTonemapEnabled: Boolean = false
+        private set
+
+    fun setHardwareFlatTonemap(enabled: Boolean) {
+        isHardwareFlatTonemapEnabled = enabled
+    }
+
     val timestampIsoMap = TimestampIsoMap()
 
     @Volatile
@@ -994,6 +1070,44 @@ void main() {
     private val blitFinalMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
+    private fun resolveEffectivePreviewRotation(outW: Int, outH: Int, requestedRotation: Int): Int {
+        if (outW <= 0 || outH <= 0 || outW == outH) return requestedRotation
+        return if (outW < outH) {
+            if (requestedRotation == Surface.ROTATION_180) Surface.ROTATION_180 else Surface.ROTATION_0
+        } else {
+            if (requestedRotation == Surface.ROTATION_270) Surface.ROTATION_270 else Surface.ROTATION_90
+        }
+    }
+
+    private fun displayRotationDegrees(rotation: Int): Int = when (rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    /**
+     * Computes relative GL texture-coordinate rotation from ROTATION_0 portrait (already aligned by stMatrix)
+     * across all 4 display rotations using:
+     * - Rear camera: (sensorOrientation - displayDegrees + 360) % 360
+     * - Front camera: (sensorOrientation + displayDegrees) % 360
+     */
+    private fun computeRelativePreviewRotationDeg(rotation: Int, isFront: Boolean, sensorOri: Int): Float {
+        val displayDeg = displayRotationDegrees(rotation)
+        val baseDeg = ((sensorOri % 360) + 360) % 360
+        val targetDeg = if (isFront) {
+            (sensorOri + displayDeg) % 360
+        } else {
+            (sensorOri - displayDeg + 360) % 360
+        }
+        return when ((targetDeg - baseDeg + 360) % 360) {
+            90 -> 90f
+            180 -> 180f
+            270 -> -90f
+            else -> 0f
+        }
+    }
+
     private fun computeBlitPreviewMatrix(
         fboW: Int,
         fboH: Int,
@@ -1001,16 +1115,15 @@ void main() {
         outH: Int,
         rotation: Int,
         isFront: Boolean,
+        sensorOri: Int,
         anamorphic: Float
     ): FloatArray {
         val aspect = computeAspectMatrix(previewAspectMatrix, fboW, fboH, outW, outH, rotation, anamorphic)
-        val relRotDeg = when (rotation) {
-            Surface.ROTATION_0 -> 90f
-            Surface.ROTATION_90 -> 0f
-            Surface.ROTATION_180 -> -90f
-            Surface.ROTATION_270 -> 180f
-            else -> 90f
-        }
+        val previewDeg = computeRelativePreviewRotationDeg(rotation, isFront, sensorOri)
+        val encoderDeg = computeRelativePreviewRotationDeg(Surface.ROTATION_90, isFront, sensorOri)
+        val rawRel = (((previewDeg - encoderDeg).toInt() % 360) + 360) % 360
+        val relRotDeg = if (rawRel == 270) -90f else rawRel.toFloat()
+
         Matrix.setIdentityM(blitRotMatrix, 0)
         if (relRotDeg != 0f) {
             Matrix.translateM(blitRotMatrix, 0, 0.5f, 0.5f, 0.0f)
@@ -1030,18 +1143,11 @@ void main() {
         stMatrix: FloatArray,
         rotation: Int,
         isFront: Boolean,
+        sensorOri: Int,
         outMatrix: FloatArray = previewMatrix
     ): FloatArray {
         System.arraycopy(stMatrix, 0, outMatrix, 0, 16)
-        // OutputConfiguration.MIRROR_MODE_NONE ensures SurfaceTexture.getTransformMatrix(stMatrix)
-        // aligns both Rear (90 deg) and Front (270 deg) sensors upright in ROTATION_0 portrait
-        // without baked-in HAL mirroring. Screen-relative rotation is identical for both sensors.
-        val rotationDeg = when (rotation) {
-            Surface.ROTATION_90 -> -90f
-            Surface.ROTATION_270 -> 90f
-            Surface.ROTATION_180 -> 180f
-            else -> 0f // ROTATION_0 (portrait)
-        }
+        val rotationDeg = computeRelativePreviewRotationDeg(rotation, isFront, sensorOri)
         if (rotationDeg != 0f) {
             Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
             Matrix.rotateM(outMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
@@ -1049,7 +1155,7 @@ void main() {
         }
 
         if (isFront) {
-            // Horizontal mirror preview in screen space for natural selfie viewfinder across all rotations
+            // Horizontal mirror preview in screen space (X -> 1.0 - X after rotation) for natural selfie viewfinder
             Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
             Matrix.scaleM(outMatrix, 0, -1.0f, 1.0f, 1.0f)
             Matrix.translateM(outMatrix, 0, -0.5f, -0.5f, 0.0f)
@@ -1060,15 +1166,19 @@ void main() {
 
     private fun computeLandscapeEncoderMatrix(
         stMatrix: FloatArray,
+        isFront: Boolean,
+        sensorOri: Int,
         outMatrix: FloatArray = encoderMatrix
     ): FloatArray {
         System.arraycopy(stMatrix, 0, outMatrix, 0, 16)
         // Native ROTATION_90 landscape coordinates (un-mirrored) so MediaCodec always encodes
         // hardware-aligned upright, true-to-life landscape frames for both Rear and Front cameras.
-        val rotationDeg = -90f
-        Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
-        Matrix.rotateM(outMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
-        Matrix.translateM(outMatrix, 0, -0.5f, -0.5f, 0.0f)
+        val rotationDeg = computeRelativePreviewRotationDeg(Surface.ROTATION_90, isFront, sensorOri)
+        if (rotationDeg != 0f) {
+            Matrix.translateM(outMatrix, 0, 0.5f, 0.5f, 0.0f)
+            Matrix.rotateM(outMatrix, 0, rotationDeg, 0.0f, 0.0f, 1.0f)
+            Matrix.translateM(outMatrix, 0, -0.5f, -0.5f, 0.0f)
+        }
         return outMatrix
     }
 
@@ -1193,8 +1303,8 @@ void main() {
     ) {
         val sW = maxOf(streamWidth, streamHeight)
         val sH = minOf(streamWidth, streamHeight)
-        val vW = maxOf(viewWidth, viewHeight)
-        val vH = minOf(viewWidth, viewHeight)
+        val vW = viewWidth.coerceAtLeast(1)
+        val vH = viewHeight.coerceAtLeast(1)
         this.streamWidth = sW
         this.streamHeight = sH
         this.previewWidth = vW
@@ -1479,6 +1589,7 @@ void main() {
         uMaxIsoLoc = GLES20.glGetUniformLocation(programId, "uMaxIso")
         uFrameSeedLoc = GLES20.glGetUniformLocation(programId, "uFrameSeed")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
+        uHardwareFlatTonemapLoc = GLES20.glGetUniformLocation(programId, "uHardwareFlatTonemap")
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
         val blitVert = loadShader(GLES20.GL_VERTEX_SHADER, BLIT_VERTEX_SHADER_CODE)
@@ -1560,8 +1671,8 @@ void main() {
     ) {
         val sW = maxOf(streamWidth, streamHeight)
         val sH = minOf(streamWidth, streamHeight)
-        val vW = maxOf(viewWidth, viewHeight)
-        val vH = minOf(viewWidth, viewHeight)
+        val vW = viewWidth.coerceAtLeast(1)
+        val vH = viewHeight.coerceAtLeast(1)
         this.streamWidth = sW
         this.streamHeight = sH
         this.previewWidth = vW
@@ -1594,6 +1705,16 @@ void main() {
             } catch (e: Throwable) {
                 Log.w(TAG, "Error setting preview surface", e)
             }
+        }
+    }
+
+    fun updatePreviewSize(viewWidth: Int, viewHeight: Int, rotation: Int? = null) {
+        if (viewWidth > 0 && viewHeight > 0) {
+            this.previewWidth = viewWidth
+            this.previewHeight = viewHeight
+        }
+        if (rotation != null) {
+            this.displayRotation = rotation
         }
     }
 
@@ -1840,7 +1961,7 @@ void main() {
 
             if (!hasLoggedFirstFrame) {
                 hasLoggedFirstFrame = true
-                Log.d("PixelCineHDR", "GL frame rendered (mode=$currentColorMode, front=$isFrontCamera, sensorOri=$sensorOrientation, rot=$displayRotation, stMatrix=${texMatrix.joinToString(",") { "%.2f".format(it) }})")
+                Log.d("PixelCineHDR", "GL frame rendered (mode=$currentColorMode, front=$isFrontCamera, sensorOri=$sensorOrientation, rot=$displayRotation, hwFlatTonemap=$isHardwareFlatTonemapEnabled, stMatrix=${texMatrix.joinToString(",") { "%.2f".format(it) }})")
             }
 
             // 3. Render pipeline: Single-pass 10-bit GL_RGB10_A2 FBO when recording & shaders match,
@@ -1849,6 +1970,7 @@ void main() {
             EGL14.eglQuerySurface(eglDisplay, pSurf, EGL14.EGL_HEIGHT, queryHeight, 0)
             val w = if (queryWidth[0] > 0) queryWidth[0] else previewWidth
             val h = if (queryHeight[0] > 0) queryHeight[0] else previewHeight
+            val effectiveRotation = resolveEffectivePreviewRotation(w, h, displayRotation)
 
             val effectivePreviewLut = if (currentColorMode == 2 || currentColorMode == 3) 0 else currentLutPreset
             val effectiveEncoderLut = if (currentColorMode == 2 || currentColorMode == 3) {
@@ -1870,7 +1992,7 @@ void main() {
                 if (isGles3) {
                     GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateFboAttachments, 0)
                 }
-                val fboMatrix = computeLandscapeEncoderMatrix(texMatrix)
+                val fboMatrix = computeLandscapeEncoderMatrix(texMatrix, isFrontCamera, sensorOrientation)
                 val fboAspect = computeAspectMatrix(
                     fboAspectMatrix, streamWidth, streamHeight, fboWidth, fboHeight, Surface.ROTATION_90, 1.0f
                 )
@@ -1887,7 +2009,7 @@ void main() {
                 GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                 val pBlitMatrix = computeBlitPreviewMatrix(
-                    fboWidth, fboHeight, w, h, displayRotation, isFrontCamera, anamorphicScale
+                    fboWidth, fboHeight, w, h, effectiveRotation, isFrontCamera, sensorOrientation, anamorphicScale
                 )
                 drawBlitQuad(fboTexId, pBlitMatrix)
                 invalidateDefaultDepthStencil()
@@ -1908,9 +2030,9 @@ void main() {
                 GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-                val pMatrix = computePreviewMatrix(texMatrix, displayRotation, isFrontCamera)
+                val pMatrix = computePreviewMatrix(texMatrix, effectiveRotation, isFrontCamera, sensorOrientation)
                 val pAspect = computeAspectMatrix(
-                    previewAspectMatrix, streamWidth, streamHeight, w, h, displayRotation, anamorphicScale
+                    previewAspectMatrix, streamWidth, streamHeight, w, h, effectiveRotation, anamorphicScale
                 )
                 drawQuad(
                     matrix = pMatrix,
@@ -1935,7 +2057,7 @@ void main() {
                         GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-                        val eMatrix = computeLandscapeEncoderMatrix(texMatrix)
+                        val eMatrix = computeLandscapeEncoderMatrix(texMatrix, isFrontCamera, sensorOrientation)
                         val eAspect = computeAspectMatrix(
                             encoderAspectMatrix, streamWidth, streamHeight, encoderWidth, encoderHeight, Surface.ROTATION_90, 1.0f
                         )
@@ -2058,6 +2180,12 @@ void main() {
         }
         if (uExposureTrimLoc != -1) {
             GLES20.glUniform1f(uExposureTrimLoc, exposureTrim)
+        }
+        if (uHardwareFlatTonemapLoc != -1) {
+            GLES20.glUniform1i(
+                uHardwareFlatTonemapLoc,
+                if (isHardwareFlatTonemapEnabled && effectiveInputRangeMode == 0) 1 else 0
+            )
         }
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)

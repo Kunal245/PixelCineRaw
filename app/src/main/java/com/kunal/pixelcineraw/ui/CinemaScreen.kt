@@ -92,7 +92,6 @@ fun CinemaScreen(
     }
 
     val configuration = LocalConfiguration.current
-    val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
     val hudProgress by animateFloatAsState(
         targetValue = if (!state.isCleanViewfinder) 1f else 0f,
@@ -125,11 +124,16 @@ fun CinemaScreen(
         activeDial = if (activeDial == target) ActiveDial.NONE else target
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
+        val isPortrait = if (constraints.maxWidth != constraints.maxHeight) {
+            constraints.maxHeight > constraints.maxWidth
+        } else {
+            configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        }
         // 1. 100% Edge-to-Edge Full-Bleed Viewfinder
         Viewfinder(
             viewModel = viewModel,
@@ -375,7 +379,8 @@ fun CinemaScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(start = 24.dp, end = 96.dp, bottom = 10.dp)
+                        .displayCutoutPadding()
+                        .padding(start = 16.dp, end = 128.dp, bottom = 10.dp)
                         .graphicsLayer {
                             alpha = hudProgress
                             translationY = (1f - hudProgress) * 44.dp.toPx()
@@ -506,7 +511,8 @@ fun CinemaScreen(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(start = 24.dp, end = 96.dp, bottom = 110.dp)
+                            .displayCutoutPadding()
+                            .padding(start = 16.dp, end = 128.dp, bottom = 112.dp)
                             .widthIn(max = 460.dp)
                             .graphicsLayer {
                                 alpha = dialProgress

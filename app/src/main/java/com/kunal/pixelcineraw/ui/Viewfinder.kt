@@ -18,6 +18,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -40,10 +42,12 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -85,14 +89,11 @@ fun Viewfinder(
     var surfaceViewRef by remember { mutableStateOf<AutoFitSurfaceView?>(null) }
 
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
-    val isPortrait = configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
 
-    LaunchedEffect(state.currentSensorSpec, state.videoResolution, isPortrait) {
-        val vRes = state.videoResolution
-        val w = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
-        val h = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
-        surfaceViewRef?.setAspectRatio(w, h)
-    }
+    var pinchAutoHideJob by remember { mutableStateOf<Job?>(null) }
+    val onDismissOverlaysState = rememberUpdatedState(onDismissOverlays)
 
     LaunchedEffect(state.colorProfile, state.isRecording, state.targetFps) {
         surfaceViewRef?.applyColorProfileSurfaceState(
@@ -102,15 +103,24 @@ fun Viewfinder(
         )
     }
 
-    val context = LocalContext.current
     DisposableEffect(context) {
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
-                val rotation = viewModel.cameraController.getDisplayRotation()
-                viewModel.cameraController.setDisplayRotation(rotation)
+                val sv = surfaceViewRef
+                val rawRot = sv?.display?.rotation ?: viewModel.cameraController.getDisplayRotation()
+                val effectiveRot = if (sv != null && sv.width > 0 && sv.height > 0 && sv.width != sv.height) {
+                    if (sv.width < sv.height) {
+                        if (rawRot == android.view.Surface.ROTATION_180) android.view.Surface.ROTATION_180 else android.view.Surface.ROTATION_0
+                    } else {
+                        if (rawRot == android.view.Surface.ROTATION_270) android.view.Surface.ROTATION_270 else android.view.Surface.ROTATION_90
+                    }
+                } else {
+                    rawRot
+                }
+                viewModel.cameraController.setDisplayRotation(effectiveRot)
             }
         }
         displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
@@ -119,15 +129,7 @@ fun Viewfinder(
         }
     }
 
-    var pinchAutoHideJob by remember { mutableStateOf<Job?>(null) }
-
-    val vRes = state.videoResolution
-    val frameW = if (isPortrait) minOf(vRes.width, vRes.height).coerceAtLeast(1) else maxOf(vRes.width, vRes.height).coerceAtLeast(1)
-    val frameH = if (isPortrait) maxOf(vRes.width, vRes.height).coerceAtLeast(1) else minOf(vRes.width, vRes.height).coerceAtLeast(1)
-    val targetAspect = frameW.toFloat() / frameH.toFloat()
-    val onDismissOverlaysState = rememberUpdatedState(onDismissOverlays)
-
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
@@ -138,9 +140,26 @@ fun Viewfinder(
             },
         contentAlignment = Alignment.Center
     ) {
+        val isPortrait = if (constraints.maxWidth != constraints.maxHeight) {
+            constraints.maxHeight > constraints.maxWidth
+        } else {
+            configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        }
+
+        val vRes = state.videoResolution
+        val frameW = if (isPortrait) minOf(vRes.width, vRes.height).coerceAtLeast(1) else maxOf(vRes.width, vRes.height).coerceAtLeast(1)
+        val frameH = if (isPortrait) maxOf(vRes.width, vRes.height).coerceAtLeast(1) else minOf(vRes.width, vRes.height).coerceAtLeast(1)
+        val targetAspect = frameW.toFloat() / frameH.toFloat()
+        val containerAspect = constraints.maxWidth.toFloat().coerceAtLeast(1f) / constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val matchHeightFirst = containerAspect > targetAspect
+
+        LaunchedEffect(frameW, frameH) {
+            surfaceViewRef?.setAspectRatio(frameW, frameH)
+        }
+
         // Active aspect-accurate capture container
         Box(
-            modifier = Modifier.aspectRatio(targetAspect),
+            modifier = Modifier.aspectRatio(targetAspect, matchHeightConstraintsFirst = matchHeightFirst),
             contentAlignment = Alignment.Center
         ) {
             AndroidView(
@@ -149,14 +168,15 @@ fun Viewfinder(
                     AutoFitSurfaceView(ctx).apply {
                         surfaceViewRef = this
                         setFullBleed(false)
-                        val curW = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
-                        val curH = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
-                        setAspectRatio(curW, curH)
+                        setAspectRatio(frameW, frameH)
                         applyColorProfileSurfaceState(
                             profile = state.colorProfile,
                             isRecording = state.isRecording,
                             targetFps = state.targetFps
                         )
+                        onSurfaceSizeChangedListener = { w, h, rot ->
+                            viewModel.cameraController.onPreviewSurfaceSizeChanged(w, h, rot)
+                        }
 
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -177,19 +197,19 @@ fun Viewfinder(
 
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                                 val curState = viewModel.state.value
-                                val curRes = curState.videoResolution
-                                val isPort = display?.rotation == android.view.Surface.ROTATION_0 || display?.rotation == android.view.Surface.ROTATION_180 ||
-                                        curState.orientationLockMode == com.kunal.pixelcineraw.camera.OrientationLockMode.LOCK_PORTRAIT
-                                val cW = if (isPort) minOf(curRes.width, curRes.height) else maxOf(curRes.width, curRes.height)
-                                val cH = if (isPort) maxOf(curRes.width, curRes.height) else minOf(curRes.width, curRes.height)
-                                setAspectRatio(cW, cH)
                                 applyColorProfileSurfaceState(
                                     profile = curState.colorProfile,
                                     force = false,
                                     isRecording = curState.isRecording,
                                     targetFps = curState.targetFps
                                 )
-                                display?.rotation?.let { viewModel.cameraController.setDisplayRotation(it) }
+                                val rawRot = display?.rotation ?: viewModel.cameraController.getDisplayRotation()
+                                val effectiveRot = when {
+                                    width < height -> if (rawRot == android.view.Surface.ROTATION_180) android.view.Surface.ROTATION_180 else android.view.Surface.ROTATION_0
+                                    width > height -> if (rawRot == android.view.Surface.ROTATION_270) android.view.Surface.ROTATION_270 else android.view.Surface.ROTATION_90
+                                    else -> rawRot
+                                }
+                                viewModel.cameraController.onPreviewSurfaceSizeChanged(width, height, effectiveRot)
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -200,6 +220,12 @@ fun Viewfinder(
                 },
                 update = { view ->
                     surfaceViewRef = view
+                    view.setAspectRatio(frameW, frameH)
+                    view.applyColorProfileSurfaceState(
+                        profile = state.colorProfile,
+                        isRecording = state.isRecording,
+                        targetFps = state.targetFps
+                    )
                 }
             )
 
@@ -263,52 +289,99 @@ fun Viewfinder(
                     }
                 }
                 .pointerInput(Unit) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (viewModel.state.value.focusMode == FocusMode.LOCKED ||
-                                viewModel.state.value.tapToFocusPoint != null ||
-                                viewModel.state.value.isAeAfLocked
-                            ) {
-                                viewModel.cameraController.unlockFocusToContinuous()
-                                reticleAutoHideJob?.cancel()
-                                tapOffset = null
-                            }
-                        },
-                        onTap = { offset ->
-                            if (onDismissOverlaysState.value()) {
-                                return@detectTapGestures
-                            }
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downOffset = down.position
+                        var cancelled = false
+                        var releasedEarly = false
 
-                            val normX = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            val normY = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
-                            viewModel.cameraController.tapToFocus(normX, normY)
+                        val holdOutcome = withTimeoutOrNull(450L) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val activeCount = event.changes.count { it.pressed }
+                                if (activeCount > 1) {
+                                    cancelled = true
+                                    break
+                                }
+                                val primary = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                if (primary == null || !primary.pressed) {
+                                    releasedEarly = true
+                                    break
+                                }
+                                if ((primary.position - downOffset).getDistance() > touchSlop) {
+                                    cancelled = true
+                                    break
+                                }
+                            }
+                            releasedEarly
+                        }
 
-                            tapOffset = offset
-                            reticleAutoHideJob?.cancel()
-                            reticleAutoHideJob = coroutineScope.launch {
-                                reticleScale.snapTo(1.28f)
-                                reticleAlpha.snapTo(1.0f)
-                                reticleScale.animateTo(
-                                    targetValue = 1.0f,
-                                    animationSpec = spring(
-                                        stiffness = Spring.StiffnessMediumLow,
-                                        dampingRatio = 0.82f
-                                    )
-                                )
-                                delay(3500L)
-                                reticleAlpha.animateTo(0.0f, tween(350))
-                                tapOffset = null
+                        if (!cancelled) {
+                            val normX = (downOffset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            val normY = (downOffset.y / size.height.toFloat()).coerceIn(0f, 1f)
+
+                            if (holdOutcome == null) {
+                                // Long-press >= 450ms -> Lock AE/AF permanently until unlocked
+                                if (!onDismissOverlaysState.value()) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.cameraController.lockAeAfAtPoint(normX, normY)
+
+                                    tapOffset = downOffset
+                                    reticleAutoHideJob?.cancel()
+                                    reticleAutoHideJob = coroutineScope.launch {
+                                        reticleScale.snapTo(1.28f)
+                                        reticleAlpha.snapTo(1.0f)
+                                        reticleScale.animateTo(
+                                            targetValue = 1.0f,
+                                            animationSpec = spring(
+                                                stiffness = Spring.StiffnessMediumLow,
+                                                dampingRatio = 0.82f
+                                            )
+                                        )
+                                        delay(2500L)
+                                        reticleAlpha.animateTo(0.0f, tween(350))
+                                        tapOffset = null
+                                    }
+                                }
+                                // Drain remaining press events so finger lift never triggers a second tap
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.none { it.pressed }) break
+                                }
+                            } else if (holdOutcome) {
+                                // Single tap (< 450ms) -> iPhone-style focus pull & auto-resume Continuous AF after 2.5s
+                                if (!onDismissOverlaysState.value()) {
+                                    viewModel.cameraController.tapToFocus(normX, normY)
+
+                                    tapOffset = downOffset
+                                    reticleAutoHideJob?.cancel()
+                                    reticleAutoHideJob = coroutineScope.launch {
+                                        reticleScale.snapTo(1.28f)
+                                        reticleAlpha.snapTo(1.0f)
+                                        reticleScale.animateTo(
+                                            targetValue = 1.0f,
+                                            animationSpec = spring(
+                                                stiffness = Spring.StiffnessMediumLow,
+                                                dampingRatio = 0.82f
+                                            )
+                                        )
+                                        delay(2500L)
+                                        reticleAlpha.animateTo(0.0f, tween(350))
+                                        tapOffset = null
+                                    }
+                                }
                             }
                         }
-                    )
+                    }
                 }
         ) {
             val maxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
             val maxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-            val isFocusPinned = state.focusMode == FocusMode.LOCKED && state.tapToFocusPoint != null
+            val isExplicitLockActive = state.isAeAfLocked || state.focusMode == FocusMode.LOCKED
 
-            // Subtle pinned-target marker after active reticle fades so user sees where AF is locked without breathing
-            if (tapOffset == null && isFocusPinned) {
+            // Subtle pinned-target marker only when long-press AE/AF LOCK is active after active reticle fades
+            if (tapOffset == null && isExplicitLockActive && state.tapToFocusPoint != null) {
                 val pinnedPt = state.tapToFocusPoint!!
                 val pinColor = if (state.isAeAfLocked) CinemaCrimson else CinemaAmber
                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -330,14 +403,10 @@ fun Viewfinder(
                 }
             }
 
-            // Subtle AF Lock indicator pill (tapping returns smoothly to CONTINUOUS_VIDEO)
-            if (isFocusPinned || state.isAeAfLocked) {
+            // AE/AF LOCKED indicator pill (only shown for long-press AE/AF Lock; tapping unlocks to CONTINUOUS_VIDEO)
+            if (isExplicitLockActive) {
                 val badgeColor = if (state.isAeAfLocked) CinemaCrimson else CinemaAmber
-                val badgeText = when {
-                    state.isAeAfLocked -> "AE/AF LOCKED"
-                    state.isAfConverged -> "AF LOCKED"
-                    else -> "AF PINNED"
-                }
+                val badgeText = if (state.isAeAfLocked) "AE/AF LOCKED" else "AF LOCKED"
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -499,7 +568,7 @@ fun Viewfinder(
                                 )
                             }
                             .clickable {
-                                if (state.focusMode == FocusMode.LOCKED && !state.isAeAfLocked) {
+                                if (state.isAeAfLocked || state.focusMode == FocusMode.LOCKED) {
                                     reticleAutoHideJob?.cancel()
                                     tapOffset = null
                                     viewModel.cameraController.unlockFocusToContinuous()
@@ -510,11 +579,7 @@ fun Viewfinder(
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = when {
-                                state.isAeAfLocked -> "AE/AF LOCKED"
-                                state.focusMode == FocusMode.LOCKED -> if (state.isAfConverged) "AF LOCKED ✕" else "AF SCANNING"
-                                else -> "LOCK AE/AF"
-                            },
+                            text = if (state.isAeAfLocked) "AE/AF LOCKED" else "LOCK AE/AF",
                             color = CinemaWhite,
                             fontSize = 8.sp,
                             fontWeight = FontWeight.Black,

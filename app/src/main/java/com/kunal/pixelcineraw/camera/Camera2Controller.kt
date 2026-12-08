@@ -12,6 +12,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
 import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
@@ -24,6 +25,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.util.Size
+import android.view.Display
 import android.view.PixelCopy
 import android.view.Surface
 import android.view.WindowManager
@@ -194,6 +196,50 @@ class Camera2Controller(
     private var framesSinceLastHardwareIsoUpdate = 0
     private var activeTapMeteringRect: MeteringRectangle? = null
 
+    // Hardware Log TonemapCurve Cache & Tap-to-Focus Auto-Resume State
+    private var cachedFlatTonemapPointCount: Int = 0
+    private var cachedFlatTonemapCurve: TonemapCurve? = null
+    @Volatile private var isTapFocusSettling: Boolean = false
+    private val autoResumeContinuousAfRunnable = Runnable {
+        isTapFocusSettling = false
+        val stateVal = _state.value
+        if (stateVal.isAeAfLocked || stateVal.focusMode == FocusMode.MANUAL) {
+            return@Runnable
+        }
+        if (stateVal.focusMode != FocusMode.AUTO_CONTINUOUS || stateVal.tapToFocusPoint != null) {
+            _state.update {
+                it.copy(
+                    focusMode = FocusMode.AUTO_CONTINUOUS,
+                    tapToFocusPoint = null,
+                    isAfConverged = false
+                )
+            }
+        }
+        val session = captureSession
+        val builder = previewRequestBuilder
+        val handler = cameraHandler
+        if (session != null && builder != null && handler != null) {
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                activeTapMeteringRect?.let { rect ->
+                    val spec = _state.value.currentSensorSpec
+                    if (spec != null) {
+                        val chars = getCameraCharacteristics(spec.cameraId)
+                        val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+                        val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                        if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                        if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+                    }
+                }
+                createAndSetRepeatingRequest()
+                Log.i(TAG, "Auto-resumed CONTROL_AF_MODE_CONTINUOUS_VIDEO after tap-to-focus settle (2.5s)")
+            } catch (e: Exception) {
+                Log.w(TAG, "Error auto-resuming continuous AF", e)
+            }
+        }
+    }
+
     init {
         startBackgroundThread()
         probeSensors()
@@ -311,6 +357,9 @@ class Camera2Controller(
 
                 val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
                 val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+                val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: intArrayOf()
+                val maxTonemapCurvePoints = chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+                Log.i(TAG, "Sensor $id tonemapModes=${tonemapModes.contentToString()}, maxCurvePoints=$maxTonemapCurvePoints")
 
                 val spec = CameraSensorSpec(
                     cameraId = id,
@@ -338,6 +387,8 @@ class Camera2Controller(
                     videoSizes = videoSizes,
                     supportedNoiseReductionModes = nrModes,
                     supportedEdgeModes = edgeModes,
+                    supportedTonemapModes = tonemapModes,
+                    maxTonemapCurvePoints = maxTonemapCurvePoints,
                     isUltraWide = isUltraWide,
                     isMainWide = isMain,
                     isLogicalMultiCamera = isLogicalMultiCam,
@@ -436,24 +487,39 @@ class Camera2Controller(
         return minOf(desiredFps, maxUpper).coerceAtLeast(15)
     }
 
-    fun getDisplayRotation(): Int {
-        val isPort = context.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
-        if (isPort) return Surface.ROTATION_0
+    @Volatile
+    private var latestActivityDisplayRotation: Int? = null
+    @Volatile
+    private var lastPreviewSurfaceW: Int = 0
+    @Volatile
+    private var lastPreviewSurfaceH: Int = 0
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                context.display?.rotation ?: Surface.ROTATION_90
-            } catch (e: Exception) {
-                Surface.ROTATION_90
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.rotation ?: Surface.ROTATION_90
+    fun getDisplayRotation(): Int {
+        val dmRotation = try {
+            (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                ?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation
+        } catch (_: Exception) {
+            null
         }
+        val rawRotation = latestActivityDisplayRotation ?: dmRotation ?: Surface.ROTATION_90
+        if (_state.value.orientationLockMode == OrientationLockMode.LOCK_PORTRAIT) {
+            return if (rawRotation == Surface.ROTATION_180) Surface.ROTATION_180 else Surface.ROTATION_0
+        }
+        return rawRotation
     }
 
     fun setDisplayRotation(rotation: Int) {
+        latestActivityDisplayRotation = rotation
         hlgGlRenderer?.setDisplayRotation(rotation)
+    }
+
+    fun onPreviewSurfaceSizeChanged(width: Int, height: Int, rotation: Int) {
+        if (width > 0 && height > 0) {
+            lastPreviewSurfaceW = width
+            lastPreviewSurfaceH = height
+        }
+        latestActivityDisplayRotation = rotation
+        hlgGlRenderer?.updatePreviewSize(width, height, rotation)
     }
 
     /**
@@ -461,15 +527,26 @@ class Camera2Controller(
      * landscape (ROTATION_90) encoder surface so all devices/players rotate upright in hardware.
      */
     fun computeVideoOrientationHint(): Int {
+        val isFront = _state.value.currentSensorSpec?.isFrontCamera == true
         if (_state.value.orientationLockMode == OrientationLockMode.LOCK_PORTRAIT) {
-            return 90
+            return if (isFront) 270 else 90
         }
-        return when (getDisplayRotation()) {
-            Surface.ROTATION_0 -> 90
-            Surface.ROTATION_90 -> 0
-            Surface.ROTATION_180 -> 270
-            Surface.ROTATION_270 -> 180
-            else -> 90
+        return if (isFront) {
+            when (getDisplayRotation()) {
+                Surface.ROTATION_0 -> 270
+                Surface.ROTATION_90 -> 0
+                Surface.ROTATION_180 -> 90
+                Surface.ROTATION_270 -> 180
+                else -> 270
+            }
+        } else {
+            when (getDisplayRotation()) {
+                Surface.ROTATION_0 -> 90
+                Surface.ROTATION_90 -> 0
+                Surface.ROTATION_180 -> 270
+                Surface.ROTATION_270 -> 180
+                else -> 90
+            }
         }
     }
 
@@ -489,6 +566,8 @@ class Camera2Controller(
         closeCamera()
         hlgGlRenderer?.setPreviewSurface(null, 0, 0, 0, 0)
         previewSurface = null
+        lastPreviewSurfaceW = 0
+        lastPreviewSurfaceH = 0
     }
 
     @SuppressLint("MissingPermission")
@@ -678,7 +757,9 @@ class Camera2Controller(
                 it.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
                 hlgGlRenderer = it
             }
+            val initialUseFlatTonemap = shouldUseHardwareFlatTonemapForProfile(spec, _state.value, selectedDrProfile)
             renderer.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
+            renderer.setHardwareFlatTonemap(initialUseFlatTonemap)
             renderer.setSensorMaxIso(getActiveSensorMaxAnalogIso())
             renderer.setInputDynamicRangeProfile(selectedDrProfile)
 
@@ -697,11 +778,21 @@ class Camera2Controller(
                 return
             }
 
-            val isPortrait = getDisplayRotation() == Surface.ROTATION_0 || getDisplayRotation() == Surface.ROTATION_180 ||
+            val rot = getDisplayRotation()
+            val isPortrait = when {
+                lastPreviewSurfaceW > 0 && lastPreviewSurfaceH > 0 && lastPreviewSurfaceW != lastPreviewSurfaceH ->
+                    lastPreviewSurfaceW < lastPreviewSurfaceH
+                else -> rot == Surface.ROTATION_0 || rot == Surface.ROTATION_180 ||
                     _state.value.orientationLockMode == OrientationLockMode.LOCK_PORTRAIT
+            }
             val prevW = if (isPortrait) minOf(vRes.width, vRes.height) else maxOf(vRes.width, vRes.height)
             val prevH = if (isPortrait) maxOf(vRes.width, vRes.height) else minOf(vRes.width, vRes.height)
-            renderer.setDisplayRotation(getDisplayRotation())
+            val effectiveRot = when {
+                prevW < prevH -> if (rot == Surface.ROTATION_180) Surface.ROTATION_180 else Surface.ROTATION_0
+                prevW > prevH -> if (rot == Surface.ROTATION_270) Surface.ROTATION_270 else Surface.ROTATION_90
+                else -> rot
+            }
+            renderer.setDisplayRotation(effectiveRot)
             renderer.setCameraOrientation(spec.isFrontCamera, spec.sensorOrientation)
             renderer.setPreviewSurface(surface, prevW, prevH, streamSize.width, streamSize.height)
             renderer.setColorMode(_state.value.colorProfile)
@@ -959,7 +1050,7 @@ class Camera2Controller(
         val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
         if (maxAeRegions > 0) {
             val tapRect = activeTapMeteringRect
-            if (tapRect != null && state.tapToFocusPoint != null) {
+            if (tapRect != null) {
                 builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapRect))
             } else {
                 when (state.aeMeteringMode) {
@@ -989,6 +1080,9 @@ class Camera2Controller(
             }
         }
 
+        val useFlatHardwareTonemap = shouldUseHardwareFlatTonemap(spec, state)
+        hlgGlRenderer?.setHardwareFlatTonemap(useFlatHardwareTonemap)
+
         // 3. Exposure & Sensitivity (Shutter & ISO & EV)
         val useHardwareAe = !state.isManualExposure || state.isAutoIso
 
@@ -996,10 +1090,11 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.CONTROL_AE_LOCK, state.isAeAfLocked)
 
-            // Highlight headroom bias: In 8-bit STANDARD capture feeding HLG10/HDR10+/PIXEL-LOG curves,
-            // bias AE by -1.0 EV below user's EV compensation before GL +1.0 EV recovery.
-            // Native 10-bit Camera2 hardware dynamic range preserves HDR highlights natively (1.0x gain).
+            // Highlight headroom bias: In 8-bit STANDARD capture without hardware flat TonemapCurve,
+            // bias AE by -1.0 EV before GL +1.0 EV recovery.
+            // When hardware 32-pt log TonemapCurve or native 10-bit DynamicRangeProfile is active, run at EV 0.0.
             val useSdrHeadroomBias = activeSessionDynamicRangeProfile == DynamicRangeProfiles.STANDARD &&
+                    !useFlatHardwareTonemap &&
                     (state.colorProfile == ColorProfile.HLG_10BIT ||
                      state.colorProfile == ColorProfile.HDR10_PLUS ||
                      state.colorProfile == ColorProfile.FLAT_LOG)
@@ -1083,13 +1178,16 @@ class Camera2Controller(
             builder.set(CaptureRequest.FLASH_MODE, flashMode)
         }
 
-        // 3. Manual Focus / Anti-Breathing Tap-to-Focus Lock / Continuous AF
+        // 3. Manual Focus / Long-Press AE+AF Lock / Tap-to-Focus Settle / Continuous AF
+        val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
         when {
-            state.isAeAfLocked || state.focusMode == FocusMode.LOCKED -> {
+            state.isAeAfLocked || state.focusMode == FocusMode.LOCKED || isTapFocusSettling -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-                activeTapMeteringRect?.let { rect ->
-                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                if (maxAfRegions > 0) {
+                    activeTapMeteringRect?.let { rect ->
+                        builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                    }
                 }
             }
             state.focusMode == FocusMode.MANUAL -> {
@@ -1100,6 +1198,11 @@ class Camera2Controller(
             state.focusMode == FocusMode.AUTO_CONTINUOUS -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                if (maxAfRegions > 0) {
+                    activeTapMeteringRect?.let { rect ->
+                        builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                    }
+                }
             }
             else -> {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
@@ -1177,8 +1280,18 @@ class Camera2Controller(
             builder.set(CaptureRequest.SCALER_CROP_REGION, cachedCropRect)
         }
 
-        // 7. Tone Curves: High quality ISP tone-mapping across all modes for neutral white highlights
-        builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+        // 7. Tone Curves: 32-point Hardware Log TonemapCurve for CINEMA / PIXEL-LOG wide DR, else FAST
+        if (useFlatHardwareTonemap) {
+            builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+            builder.set(CaptureRequest.TONEMAP_CURVE, getOrCreateFlatLogTonemapCurve(spec.maxTonemapCurvePoints))
+        } else {
+            val fallbackTonemap = if (spec.supportedTonemapModes.contains(CaptureRequest.TONEMAP_MODE_FAST)) {
+                CaptureRequest.TONEMAP_MODE_FAST
+            } else {
+                CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+            }
+            builder.set(CaptureRequest.TONEMAP_MODE, fallbackTonemap)
+        }
 
         // 8. Hybrid Cinema ISP (RAW optical luma sharpness + GPU YCbCr chroma denoise) vs Raw/Clean vs Stock
         when (state.ispMode) {
@@ -1269,7 +1382,8 @@ class Camera2Controller(
                 val oisActual = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
                 val eisActual = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
                 val afActual = result.get(CaptureResult.CONTROL_AF_MODE)
-                Log.i(TAG, "Hardware CaptureResult: OIS=$oisActual, EIS=$eisActual (mode=${_state.value.stabilizationMode}, fps=${_state.value.targetFps}), AF=$afActual")
+                val tmActual = result.get(CaptureResult.TONEMAP_MODE)
+                Log.i(TAG, "Hardware CaptureResult: OIS=$oisActual, EIS=$eisActual (mode=${_state.value.stabilizationMode}, fps=${_state.value.targetFps}), AF=$afActual, TM=$tmActual")
             }
 
             // Track AF lock convergence for tap-to-focus anti-breathing lock feedback
@@ -1850,9 +1964,60 @@ class Camera2Controller(
         lastAppliedWbKelvin = defaultState.wbKelvin
         smoothedWbKelvin = defaultState.wbKelvin.toFloat()
 
+        cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
+        activeTapMeteringRect = null
         hlgGlRenderer?.setCinemaIspEnabled(defaultState.ispMode == IspMode.CINEMA)
+        hlgGlRenderer?.setHardwareFlatTonemap(shouldUseHardwareFlatTonemap(spec, defaultState))
         selectLens(defaultState.selectedLens)
         createAndSetRepeatingRequest()
+    }
+
+    private fun shouldUseHardwareFlatTonemap(spec: CameraSensorSpec?, state: CinemaState): Boolean {
+        return shouldUseHardwareFlatTonemapForProfile(spec, state, activeSessionDynamicRangeProfile)
+    }
+
+    private fun shouldUseHardwareFlatTonemapForProfile(
+        spec: CameraSensorSpec?,
+        state: CinemaState,
+        drProfile: Long
+    ): Boolean {
+        if (spec == null) return false
+        if (drProfile != DynamicRangeProfiles.STANDARD) return false
+        val supportsContrastCurve = spec.supportedTonemapModes.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) &&
+            spec.maxTonemapCurvePoints >= 16
+        if (!supportsContrastCurve) return false
+        return state.ispMode == IspMode.CINEMA || state.colorProfile == ColorProfile.FLAT_LOG
+    }
+
+    private fun getOrCreateFlatLogTonemapCurve(maxPoints: Int): TonemapCurve {
+        val pointCount = maxPoints.coerceIn(16, 32)
+        val existing = cachedFlatTonemapCurve
+        if (existing != null && cachedFlatTonemapPointCount == pointCount) {
+            return existing
+        }
+        val curve = FloatArray(pointCount * 2)
+        val normDenom = kotlin.math.ln(4.8)
+        for (i in 0 until pointCount) {
+            val t = i.toDouble() / (pointCount - 1).toDouble()
+            val xIn = when (i) {
+                0 -> 0.0f
+                pointCount - 1 -> 1.0f
+                else -> Math.pow(t, 2.2).toFloat()
+            }
+            val yOut = when (i) {
+                0 -> 0.0f
+                pointCount - 1 -> 1.0f
+                else -> (kotlin.math.ln(1.0 + 3.8 * Math.pow(xIn.toDouble(), 0.68)) / normDenom)
+                    .toFloat().coerceIn(0f, 1f)
+            }
+            curve[i * 2] = xIn
+            curve[i * 2 + 1] = yOut
+        }
+        val tonemapCurve = TonemapCurve(curve, curve, curve)
+        cachedFlatTonemapPointCount = pointCount
+        cachedFlatTonemapCurve = tonemapCurve
+        return tonemapCurve
     }
 
     /**
@@ -2039,6 +2204,7 @@ class Camera2Controller(
     }
 
     fun setAeMeteringMode(mode: AeMeteringMode) {
+        activeTapMeteringRect = null
         _state.update { it.copy(aeMeteringMode = mode) }
         persistState()
         cameraHandler?.post { applyHardwareParametersRamping(force = true) }
@@ -2049,6 +2215,8 @@ class Camera2Controller(
      * CONTROL_AF_MODE_CONTINUOUS_VIDEO.
      */
     fun unlockFocusToContinuous() {
+        cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
         activeTapMeteringRect = null
         _state.update {
             it.copy(
@@ -2099,13 +2267,16 @@ class Camera2Controller(
         val maxDiopters = max(0.1f, spec?.minimumFocusDistance ?: 10.0f)
         val clampedDist = distance.coerceIn(0.0f, maxDiopters)
 
+        cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
         activeTapMeteringRect = null
         _state.update {
             it.copy(
                 focusMode = FocusMode.MANUAL,
                 focusDistance = clampedDist,
                 tapToFocusPoint = null,
-                isAfConverged = false
+                isAfConverged = false,
+                isAeAfLocked = false
             )
         }
         pendingFocusDistance.set(clampedDist)
@@ -2125,61 +2296,41 @@ class Camera2Controller(
             unlockFocusToContinuous()
             return
         }
+        cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
         _state.update { it.copy(focusMode = mode) }
         persistState()
         createAndSetRepeatingRequest()
     }
 
-    /**
-     * User Action: Tap-to-Focus + Anti-Breathing Focus Lock.
-     * Converts normalized [0, 1] preview touch coordinates to Camera2 MeteringRectangle
-     * across ROTATION_0 (portrait), ROTATION_90, ROTATION_180, ROTATION_270, video aspect crop,
-     * and active hardware zoom ratio, then triggers CONTROL_AF_MODE_AUTO + START so focus
-     * converges on the subject and stays pinned without mid-shot continuous-AF breathing.
-     */
-    fun tapToFocus(normX: Float, normY: Float) {
-        val spec = _state.value.currentSensorSpec ?: return
+    private fun computeTapMeteringRectangle(spec: CameraSensorSpec, clampedNormX: Float, clampedNormY: Float): MeteringRectangle {
         val activeArray = spec.activeArraySize
-        val session = captureSession ?: return
-        val builder = previewRequestBuilder ?: return
-        val handler = cameraHandler ?: return
-
-        val clampedNormX = normX.coerceIn(0f, 1f)
-        val clampedNormY = normY.coerceIn(0f, 1f)
-
-        // Transform screen-space [normX, normY] into landscape sensor normalized [u, v]
         val displayRot = getDisplayRotation()
-        val (u, v) = when (displayRot) {
-            Surface.ROTATION_0 -> Pair(
-                clampedNormY,
-                if (spec.isFrontCamera) clampedNormX else 1.0f - clampedNormX
-            )
-            Surface.ROTATION_180 -> Pair(
-                1.0f - clampedNormY,
-                if (spec.isFrontCamera) 1.0f - clampedNormX else clampedNormX
-            )
-            Surface.ROTATION_270 -> Pair(
-                if (spec.isFrontCamera) clampedNormX else 1.0f - clampedNormX,
-                1.0f - clampedNormY
-            )
-            else -> Pair(
-                if (spec.isFrontCamera) 1.0f - clampedNormX else clampedNormX,
-                clampedNormY
-            )
+        val (u, v) = if (spec.isFrontCamera) {
+            when (displayRot) {
+                Surface.ROTATION_0 -> Pair(1.0f - clampedNormY, 1.0f - clampedNormX)
+                Surface.ROTATION_180 -> Pair(clampedNormY, clampedNormX)
+                Surface.ROTATION_270 -> Pair(clampedNormX, 1.0f - clampedNormY)
+                else -> Pair(1.0f - clampedNormX, clampedNormY)
+            }
+        } else {
+            when (displayRot) {
+                Surface.ROTATION_0 -> Pair(clampedNormY, 1.0f - clampedNormX)
+                Surface.ROTATION_180 -> Pair(1.0f - clampedNormY, clampedNormX)
+                Surface.ROTATION_270 -> Pair(1.0f - clampedNormX, 1.0f - clampedNormY)
+                else -> Pair(clampedNormX, clampedNormY)
+            }
         }
 
-        // Active sensor array dimensions (always landscape)
         val wa = activeArray.width().toFloat()
         val ha = activeArray.height().toFloat()
         val sensorAspect = wa / ha
 
-        // Video stream aspect ratio (always landscape)
         val vRes = _state.value.videoResolution
         val resW = maxOf(vRes.width, vRes.height).toFloat()
         val resH = minOf(vRes.width, vRes.height).toFloat()
         val videoAspect = resW / resH
 
-        // Aspect-ratio crop mapping from video viewport to sensor active array
         val (xBase, yBase) = when {
             videoAspect > sensorAspect -> {
                 val hVisible = wa / videoAspect
@@ -2191,12 +2342,9 @@ class Camera2Controller(
                 val xOffset = (wa - wVisible) / 2.0f
                 Pair(xOffset + u * wVisible, v * ha)
             }
-            else -> {
-                Pair(u * wa, v * ha)
-            }
+            else -> Pair(u * wa, v * ha)
         }
 
-        // Zoom scale transformation (CONTROL_ZOOM_RATIO scales around active array center)
         val zoomRatio = _state.value.zoomRatio
         val targetHardwareZoom = if (spec.isLogicalMultiCamera) {
             zoomRatio.coerceIn(spec.zoomRatioRange.lower, spec.zoomRatioRange.upper)
@@ -2220,46 +2368,135 @@ class Camera2Controller(
         val right = min(activeArray.width(), sensorXInt + halfArea)
         val bottom = min(activeArray.height(), sensorYInt + halfArea)
 
-        val meteringRect = MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
+        return MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
+    /**
+     * iPhone-style Single Tap-to-Focus:
+     * Sets CONTROL_AF_REGIONS + CONTROL_AE_REGIONS, runs a fast CONTROL_AF_TRIGGER_START focus pull,
+     * and after 2.5 seconds automatically returns to CONTROL_AF_MODE_CONTINUOUS_VIDEO while keeping
+     * the tapped metering region active.
+     */
+    fun tapToFocus(normX: Float, normY: Float) {
+        val spec = _state.value.currentSensorSpec ?: return
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val handler = cameraHandler ?: return
+
+        val clampedNormX = normX.coerceIn(0f, 1f)
+        val clampedNormY = normY.coerceIn(0f, 1f)
+        val meteringRect = computeTapMeteringRectangle(spec, clampedNormX, clampedNormY)
         activeTapMeteringRect = meteringRect
+
+        handler.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = true
 
         _state.update {
             it.copy(
                 tapToFocusPoint = Pair(clampedNormX, clampedNormY),
-                focusMode = FocusMode.LOCKED,
-                isAfConverged = false
+                focusMode = FocusMode.AUTO_CONTINUOUS,
+                isAfConverged = false,
+                isAeAfLocked = false
             )
         }
 
         val stateSnapshot = _state.value
         val useHardwareAe = !stateSnapshot.isManualExposure || stateSnapshot.isAutoIso
+        val chars = getCameraCharacteristics(spec.cameraId)
+        val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+
         handler.post {
             try {
-                // Cancel any prior AF scan before locking onto the new region
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+                if (maxAfRegions > 0) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+                }
                 if (useHardwareAe) {
-                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                    if (maxAeRegions > 0) {
+                        builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+                    }
                 }
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
                 session.capture(builder.build(), null, handler)
 
-                // Start single-shot AF lock scan on target region (pins focus, zero mid-shot breathing)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                 if (useHardwareAe) {
                     builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
                 }
                 session.capture(builder.build(), captureCallback, handler)
 
-                // Keep CONTROL_AF_MODE_AUTO + IDLE on repeating request so focus stays locked!
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 if (useHardwareAe) {
                     builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
                 }
                 session.setRepeatingRequest(builder.build(), captureCallback, handler)
-                Log.i(TAG, "Triggered tap-to-focus lock at sensor ($sensorXInt, $sensorYInt), rot=$displayRot, zoom=$targetHardwareZoom")
+                handler.postDelayed(autoResumeContinuousAfRunnable, 2500L)
+                Log.i(TAG, "Triggered tap-to-focus pull (auto-resumes CONTINUOUS_VIDEO in 2.5s) at ${meteringRect.rect}")
             } catch (e: Exception) {
+                isTapFocusSettling = false
                 Log.e(TAG, "Failed tap-to-focus trigger", e)
+            }
+        }
+    }
+
+    /**
+     * Long-Press (>= 450ms) AE/AF LOCK:
+     * Locks focus and exposure permanently at the tapped point until explicitly unlocked.
+     */
+    fun lockAeAfAtPoint(normX: Float, normY: Float) {
+        val spec = _state.value.currentSensorSpec ?: return
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val handler = cameraHandler ?: return
+
+        val clampedNormX = normX.coerceIn(0f, 1f)
+        val clampedNormY = normY.coerceIn(0f, 1f)
+        val meteringRect = computeTapMeteringRectangle(spec, clampedNormX, clampedNormY)
+        activeTapMeteringRect = meteringRect
+
+        handler.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
+
+        _state.update {
+            it.copy(
+                tapToFocusPoint = Pair(clampedNormX, clampedNormY),
+                focusMode = FocusMode.LOCKED,
+                isAeAfLocked = true,
+                isAfConverged = false
+            )
+        }
+
+        val stateSnapshot = _state.value
+        val useHardwareAe = !stateSnapshot.isManualExposure || stateSnapshot.isAutoIso
+        val chars = getCameraCharacteristics(spec.cameraId)
+        val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+
+        handler.post {
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                if (maxAfRegions > 0) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+                }
+                if (useHardwareAe) {
+                    if (maxAeRegions > 0) {
+                        builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+                    }
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                }
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                session.capture(builder.build(), null, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                session.capture(builder.build(), captureCallback, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), captureCallback, handler)
+                Log.i(TAG, "Locked AE/AF via long-press at ${meteringRect.rect}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed long-press AE/AF lock", e)
             }
         }
     }
@@ -2344,8 +2581,9 @@ class Camera2Controller(
 
         _state.update { it.copy(colorProfile = profile, hdrPipelineStatus = status) }
 
-        // Instantly switch shader color mode on the running GL thread
+        // Instantly switch shader color mode & hardware tonemap flag on the running GL thread
         hlgGlRenderer?.setColorMode(profile)
+        hlgGlRenderer?.setHardwareFlatTonemap(shouldUseHardwareFlatTonemapForProfile(spec, _state.value, targetDrProfile))
         persistState()
 
         if (spec != null && captureSession != null && targetDrProfile != activeSessionDynamicRangeProfile) {
@@ -2401,6 +2639,7 @@ class Camera2Controller(
         }
         _state.update { it.copy(ispMode = nextMode) }
         hlgGlRenderer?.setCinemaIspEnabled(nextMode == IspMode.CINEMA)
+        hlgGlRenderer?.setHardwareFlatTonemap(shouldUseHardwareFlatTonemap(_state.value.currentSensorSpec, _state.value))
         persistState()
         createAndSetRepeatingRequest()
     }
@@ -2560,7 +2799,18 @@ class Camera2Controller(
 
     fun toggleAeAfLock() {
         val nextLock = !_state.value.isAeAfLocked
-        _state.update { it.copy(isAeAfLocked = nextLock) }
+        cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
+        if (!nextLock) {
+            unlockFocusToContinuous()
+            return
+        }
+        _state.update {
+            it.copy(
+                isAeAfLocked = true,
+                focusMode = FocusMode.LOCKED
+            )
+        }
         createAndSetRepeatingRequest()
     }
 
@@ -2714,6 +2964,9 @@ class Camera2Controller(
             return
         }
         hardwareHlgFallback = false
+        cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
+        isTapFocusSettling = false
+        activeTapMeteringRect = null
 
         val isCurrentlyFront = _state.value.isFrontCamera
         val targetIsFront = !isCurrentlyFront
@@ -2752,8 +3005,10 @@ class Camera2Controller(
                 maxZoomRatio = maxZ,
                 zoomRatio = clampedZoom,
                 focusMode = FocusMode.AUTO_CONTINUOUS,
+                tapToFocusPoint = null,
+                isAfConverged = false,
                 isTorchOn = false,
-                isAeAfLocked = if (targetIsFront) false else it.isAeAfLocked
+                isAeAfLocked = false
             )
         }
 

@@ -42,6 +42,8 @@ class AutoFitSurfaceView @JvmOverloads constructor(
     private var activeTargetFps: Int = 60
     private var appliedFrameRate: Float = -1f
 
+    var onSurfaceSizeChangedListener: ((width: Int, height: Int, rotation: Int) -> Unit)? = null
+
     init {
         holder.addCallback(this)
     }
@@ -86,16 +88,34 @@ class AutoFitSurfaceView @JvmOverloads constructor(
         val width = View.MeasureSpec.getSize(widthMeasureSpec)
         val height = View.MeasureSpec.getSize(heightMeasureSpec)
 
-        if (fullBleedMode || aspectRatioWidth == 0 || aspectRatioHeight == 0) {
+        if (width <= 0 || height <= 0 || fullBleedMode || aspectRatioWidth == 0 || aspectRatioHeight == 0) {
             // Fill 100% edge-to-edge; HlgGlRenderer.computeAspectMatrix performs 1:1 square-pixel center-crop
             setMeasuredDimension(width, height)
         } else {
             // Fits within parent preserving aspect ratio (aspect-fit / letterbox / pillarbox)
-            if (width < height * aspectRatioWidth / aspectRatioHeight) {
-                setMeasuredDimension(width, width * aspectRatioHeight / aspectRatioWidth)
+            val targetH = (width.toFloat() * aspectRatioHeight.toFloat() / aspectRatioWidth.toFloat()).toInt().coerceAtLeast(1)
+            val targetW = (height.toFloat() * aspectRatioWidth.toFloat() / aspectRatioHeight.toFloat()).toInt().coerceAtLeast(1)
+            if (targetH <= height) {
+                setMeasuredDimension(width, targetH)
             } else {
-                setMeasuredDimension(height * aspectRatioWidth / aspectRatioHeight, height)
+                setMeasuredDimension(targetW, height)
             }
+        }
+    }
+
+    private fun resolveSurfaceConsistentRotation(w: Int, h: Int): Int {
+        val rawRot = display?.rotation ?: Surface.ROTATION_0
+        return when {
+            w < h -> if (rawRot == Surface.ROTATION_180) Surface.ROTATION_180 else Surface.ROTATION_0
+            w > h -> if (rawRot == Surface.ROTATION_270) Surface.ROTATION_270 else Surface.ROTATION_90
+            else -> rawRot
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            onSurfaceSizeChangedListener?.invoke(w, h, resolveSurfaceConsistentRotation(w, h))
         }
     }
 
@@ -111,6 +131,9 @@ class AutoFitSurfaceView @JvmOverloads constructor(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (width > 0 && height > 0) {
+            onSurfaceSizeChangedListener?.invoke(width, height, resolveSurfaceConsistentRotation(width, height))
+        }
         post {
             applyColorProfileSurfaceState(
                 profile = activeProfile,

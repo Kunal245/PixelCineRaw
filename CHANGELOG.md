@@ -4,6 +4,34 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.9.0] — 2026-12-08
+
+### Hardware 32-Point Log `TonemapCurve` Wide DR, iPhone-Style Tap-to-Focus Auto-Resume & Front Camera Landscape Fix
+- **True Cinema-Grade Hardware `TonemapCurve` Wide Dynamic Range (`CameraSpecs.kt`, `Camera2Controller.kt`, `HlgGlRenderer.kt`):**
+  - Probed `TONEMAP_AVAILABLE_TONE_MAP_MODES` and `TONEMAP_MAX_CURVE_POINTS` per sensor (`65` max curve points on Pixel 9a sensors) and added a cached **32-point Log-Encoded Hardware `TonemapCurve`** (`ln(1 + 3.8 * x^0.68) / ln(4.8)`) activated when `IspMode.CINEMA` or `PIXEL-LOG` runs on `STANDARD` streams—lifting linear sensor shadows (`0.001..0.05 -> 0.022..0.257`) and compressing upper highlights (`0.25..1.00 -> 0.580..1.000`) inside the ISP before quantization at `EV 0.0` (eliminating the `-1.0 EV` SDR shadow penalty), while falling back cleanly to `TONEMAP_MODE_FAST` on `STOCK`/`CLEAN`.
+  - Passed `uHardwareFlatTonemap = 1` to `HlgGlRenderer.kt` (`0` extra texture fetches) to invert the hardware log curve back to `~4.0x` extended linear `Rec.2020` light and shape it through `applyTonemapFilmicHdrSCurve` (`0.000` black toe, crisp midtone contrast, smooth `4.0 -> 1.0` shoulder into `HDR10+` PQ / `HLG10`).
+- **iPhone-Style Tap-to-Focus Auto-Resume vs. Long-Press `AE/AF LOCK` (`Camera2Controller.kt`, `Viewfinder.kt`):**
+  - Single tap (`< 450ms`) sets `CONTROL_AF_REGIONS` + `CONTROL_AE_REGIONS`, triggers a fast `CONTROL_AF_TRIGGER_START` pull, and **automatically returns to `CONTROL_AF_MODE_CONTINUOUS_VIDEO` after `2.5 seconds`** (keeping the tapped metering region active) and fades out the amber reticle cleanly with no permanent `AF LOCKED` badge.
+  - Long-press (`>= 450ms`) triggers haptic feedback and engages persistent `AE/AF LOCKED` (`CONTROL_AF_MODE_AUTO` + `CONTROL_AE_LOCK = true`) until unlocked.
+- **Front Camera Upright & Mirrored Across All 4 Rotations (`HlgGlRenderer.kt`, `Camera2Controller.kt`):**
+  - Fixed `LENS_FACING_FRONT` relative GL rotation in `computePreviewMatrix`, `computeBlitPreviewMatrix`, and `computeLandscapeEncoderMatrix` using `(sensorOrientation + displayDegrees) % 360` with screen-space horizontal mirror (`X -> 1.0 - X` after rotation), plus synced `computeVideoOrientationHint()` and `computeTapMeteringRectangle()` across `ROTATION_0`, `ROTATION_90`, `ROTATION_180`, and `ROTATION_270`.
+
+---
+
+## [v2.8.1] — 2026-12-01
+
+### Deterministic Viewfinder Aspect, Rotation Matrix Sync & Portrait/Landscape HUD Layout
+- **Surface-Consistent GL Rotation & Sizing (`HlgGlRenderer.kt`, `Camera2Controller.kt`, `MainActivity.kt`):**
+  - Added `resolveEffectivePreviewRotation()` inside `HlgGlRenderer.renderFrame()` (for both FBO blit and direct passes) so EGL surface dimensions `(w, h)` strictly enforce orientation polarity (`w < h` -> `ROTATION_0/180`, `w > h` -> `ROTATION_90/270`), preventing narrow strip squishing or sideways frames during orientation transitions.
+  - Fixed `Camera2Controller.getDisplayRotation()` to stop calling `applicationContext.display` (which threw `UnsupportedOperationException` on Android 11+) and instead track Activity display rotation (`MainActivity.currentDisplayRotation()`) + `DisplayManager.getDisplay(Display.DEFAULT_DISPLAY)` + `onPreviewSurfaceSizeChanged()`.
+- **Synchronous Aspect-Accurate Viewfinder & Bounded Monitoring Overlays (`Viewfinder.kt`, `AutoFitSurfaceView.kt`, `MonitoringOverlays.kt`):**
+  - Derived `isPortrait` deterministically from live `BoxWithConstraints` container bounds across `Viewfinder`, `MonitoringOverlays`, and `CinemaScreen` with explicit `matchHeightConstraintsFirst` (`9:16` upright in Portrait matching `orientationHint = 90` 1:1 WYSIWYG, `16:9` in Landscape), synchronized `AutoFitSurfaceView.setAspectRatio` directly in `AndroidView.update`, and added `onSurfaceSizeChangedListener`.
+  - Kept `GridOverlay()` and `FrameGuideOverlay()` locked to the exact active video frame boundaries without bleeding into letterbox/pillarbox bars.
+- **Responsive Landscape HUD Spacing (`CinemaScreen.kt`, `MonitoringOverlays.kt`, `AndroidManifest.xml`):**
+  - Updated Landscape bottom parameter deck (`start = 16.dp, end = 128.dp`), active dial popover, and `MovableHistogramHUD` (`end = 132.dp`) to stay clear of the right shutter/lock/flip side deck and display cutout, and added `smallestScreenSize` to `MainActivity` `configChanges`.
+
+---
+
 ## [v2.8.0] — 2026-12-01
 
 ### iPhone-Grade Everyday HDR Look (`HlgGlRenderer.kt` — `0` Extra Texture Fetches, `2ms` GPU Safe)
