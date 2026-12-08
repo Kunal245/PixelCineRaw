@@ -199,6 +199,10 @@ class Camera2Controller(
     // Hardware Log TonemapCurve Cache & Tap-to-Focus Auto-Resume State
     private var cachedFlatTonemapPointCount: Int = 0
     private var cachedFlatTonemapCurve: TonemapCurve? = null
+    @Volatile private var aeSmoothedExposureProduct: Double = 0.0
+    @Volatile private var aePrevRawExposureProduct: Double = 0.0
+    @Volatile private var aeLastDamperTimestampNs: Long = 0L
+    @Volatile private var aeDamperActive: Boolean = false
     @Volatile private var isTapFocusSettling: Boolean = false
     private val autoResumeContinuousAfRunnable = Runnable {
         isTapFocusSettling = false
@@ -1056,8 +1060,8 @@ class Camera2Controller(
                 when (state.aeMeteringMode) {
                     AeMeteringMode.CENTER -> {
                         val activeArray = spec.activeArraySize
-                        val cwW = (activeArray.width() * 0.38f).roundToInt()
-                        val cwH = (activeArray.height() * 0.38f).roundToInt()
+                        val cwW = (activeArray.width() * 0.65f).roundToInt()
+                        val cwH = (activeArray.height() * 0.65f).roundToInt()
                         val cwLeft = activeArray.left + (activeArray.width() - cwW) / 2
                         val cwTop = activeArray.top + (activeArray.height() - cwH) / 2
                         val centerRect = MeteringRectangle(
@@ -1397,10 +1401,62 @@ class Camera2Controller(
             }
 
             val frameTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP)
-            if (lastIso != null) {
-                hlgGlRenderer?.currentSensorIso = lastIso!!
+            val curExpNs = lastExposureNs
+            val curIso = lastIso
+            if (curIso != null) {
+                hlgGlRenderer?.currentSensorIso = curIso
                 if (frameTimestampNs != null) {
-                    hlgGlRenderer?.timestampIsoMap?.put(frameTimestampNs, lastIso!!)
+                    hlgGlRenderer?.timestampIsoMap?.put(frameTimestampNs, curIso)
+                }
+            }
+
+            // Optical AE transition damper (~0.45s exponential low-pass on > 4% hardware AE steps)
+            val aeStateSnap = _state.value
+            val isHardwareAeActive = (!aeStateSnap.isManualExposure || aeStateSnap.isAutoIso) && !aeStateSnap.isTransitioningLens
+            var smoothGain = 1.0f
+            if (isHardwareAeActive && curExpNs != null && curExpNs > 0L && curIso != null && curIso > 0) {
+                val targetExp = curIso.toDouble() * curExpNs.toDouble()
+                val nowDamperNs = frameTimestampNs ?: System.nanoTime()
+                val prevRaw = aePrevRawExposureProduct
+                if (prevRaw <= 0.0 || aeSmoothedExposureProduct <= 0.0) {
+                    aeSmoothedExposureProduct = targetExp
+                    aePrevRawExposureProduct = targetExp
+                    aeLastDamperTimestampNs = nowDamperNs
+                    aeDamperActive = false
+                } else {
+                    val frameJumpFrac = Math.abs(targetExp - prevRaw) / prevRaw
+                    if (frameJumpFrac > 0.04) {
+                        aeDamperActive = true
+                    }
+                    aePrevRawExposureProduct = targetExp
+                    if (aeDamperActive) {
+                        val dtSec = ((nowDamperNs - aeLastDamperTimestampNs).coerceIn(1_000_000L, 100_000_000L)) / 1_000_000_000.0
+                        val alpha = 1.0 - Math.exp(-dtSec / 0.15)
+                        aeSmoothedExposureProduct += alpha * (targetExp - aeSmoothedExposureProduct)
+                        val ratio = aeSmoothedExposureProduct / targetExp
+                        if (Math.abs(ratio - 1.0) < 0.005 && frameJumpFrac <= 0.04) {
+                            aeSmoothedExposureProduct = targetExp
+                            aeDamperActive = false
+                            smoothGain = 1.0f
+                        } else {
+                            smoothGain = ratio.toFloat().coerceIn(0.65f, 1.55f)
+                        }
+                    } else {
+                        aeSmoothedExposureProduct = targetExp
+                        smoothGain = 1.0f
+                    }
+                    aeLastDamperTimestampNs = nowDamperNs
+                }
+            } else {
+                aeSmoothedExposureProduct = 0.0
+                aePrevRawExposureProduct = 0.0
+                aeLastDamperTimestampNs = 0L
+                aeDamperActive = false
+            }
+            hlgGlRenderer?.let { renderer ->
+                renderer.currentExposureSmoothGain = smoothGain
+                if (frameTimestampNs != null) {
+                    renderer.timestampExposureGainMap.put(frameTimestampNs, smoothGain)
                 }
             }
             val activePhysId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1967,10 +2023,20 @@ class Camera2Controller(
         cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
         isTapFocusSettling = false
         activeTapMeteringRect = null
+        resetAeExposureDamper()
         hlgGlRenderer?.setCinemaIspEnabled(defaultState.ispMode == IspMode.CINEMA)
         hlgGlRenderer?.setHardwareFlatTonemap(shouldUseHardwareFlatTonemap(spec, defaultState))
         selectLens(defaultState.selectedLens)
         createAndSetRepeatingRequest()
+    }
+
+    private fun resetAeExposureDamper() {
+        aeSmoothedExposureProduct = 0.0
+        aePrevRawExposureProduct = 0.0
+        aeLastDamperTimestampNs = 0L
+        aeDamperActive = false
+        hlgGlRenderer?.setExposureSmoothGain(1.0f)
+        hlgGlRenderer?.timestampExposureGainMap?.clear()
     }
 
     private fun shouldUseHardwareFlatTonemap(spec: CameraSensorSpec?, state: CinemaState): Boolean {
@@ -2967,6 +3033,7 @@ class Camera2Controller(
         cameraHandler?.removeCallbacks(autoResumeContinuousAfRunnable)
         isTapFocusSettling = false
         activeTapMeteringRect = null
+        resetAeExposureDamper()
 
         val isCurrentlyFront = _state.value.isFrontCamera
         val targetIsFront = !isCurrentlyFront

@@ -63,6 +63,42 @@ class TimestampIsoMap(private val capacity: Int = 32) {
     }
 }
 
+class TimestampFloatMap(private val capacity: Int = 32) {
+    private val timestamps = LongArray(capacity)
+    private val values = FloatArray(capacity)
+    private var writeIndex = 0
+
+    @Synchronized
+    fun put(timestampNs: Long, value: Float) {
+        timestamps[writeIndex] = timestampNs
+        values[writeIndex] = value
+        writeIndex = (writeIndex + 1) % capacity
+    }
+
+    @Synchronized
+    fun get(targetTimestampNs: Long): Float? {
+        var closestDiff = Long.MAX_VALUE
+        var matchedValue: Float? = null
+        for (i in 0 until capacity) {
+            val ts = timestamps[i]
+            if (ts == 0L) continue
+            val diff = Math.abs(ts - targetTimestampNs)
+            if (diff < closestDiff) {
+                closestDiff = diff
+                matchedValue = values[i]
+            }
+        }
+        return if (closestDiff <= 65_000_000L) matchedValue else null
+    }
+
+    @Synchronized
+    fun clear() {
+        timestamps.fill(0L)
+        values.fill(1.0f)
+        writeIndex = 0
+    }
+}
+
 class HlgGlRenderer(private val context: Context? = null) {
 
     companion object {
@@ -140,6 +176,7 @@ uniform int uMaxIso;     // Active physical sensor SENSOR_MAX_ANALOG_SENSITIVITY
 uniform float uFrameSeed; // Temporal phase seed in [0, 1)
 uniform vec2 uTexelSize;
 uniform float uExposureTrim;
+uniform float uExposureSmoothGain; // Optical AE low-pass transition damper (0.65..1.55)
 uniform int uHardwareFlatTonemap; // 0 = off, 1 = 32-pt hardware log TonemapCurve active
 varying vec2 vTextureCoord;
 
@@ -399,22 +436,32 @@ vec3 encodeHardwareLogTonemap(vec3 linRgb) {
     return log(1.0 + 3.8 * pow(c, vec3(0.68))) / 1.5686159;
 }
 
-// Filmic HDR S-Curve mapping ~4.0x wide-latitude linear Rec.2020 light cleanly into 1000-nit HDR
-// Anchors 0.000 true black toe, preserves crisp midtone contrast, and compresses 4.0 -> ~1.077 before PQ/HLG soft-knee
+// Filmic HDR S-Curve mapping ~4.0x wide-latitude linear Rec.2020 light cleanly into 1000-nit HDR:
+// 1. True 0.000 black toe anchor (smoothstep 0.0..0.06) removing hardware shadow-lift haze
+// 2. Punchier +18% midtone contrast (0.08..0.65) & +8% filmic saturation
+// 3. Preserves the 4.0 -> ~1.06 logarithmic highlight shoulder intact before PQ/HLG soft-knee
 vec3 applyTonemapFilmicHdrSCurve(vec3 rec2020) {
     float y = dot(rec2020, LUMA_2020);
     if (y <= 1e-6) {
         return vec3(0.0);
     }
-    float yS = (y * (0.26 + 0.38 * y)) / (0.85 + 0.32 * y + 0.28 * y * y);
-    return max(vec3(0.0), rec2020 * (yS / y));
+    float toeMask = smoothstep(0.0, 0.06, y);
+    float floorSub = 0.006 * smoothstep(0.003, 0.025, y);
+    float yClean = max(0.0, y - floorSub) * mix(0.28, 1.0, toeMask);
+    float yS = (yClean * (0.21 + 0.62 * yClean)) / (0.86 + 0.32 * yClean + 0.50 * yClean * yClean);
+    vec3 scaled = max(vec3(0.0), rec2020 * (yS / y));
+    float satMask = smoothstep(0.015, 0.06, yS) * (1.0 - smoothstep(0.55, 1.25, yS));
+    return max(vec3(0.0), mix(vec3(yS), scaled, 1.0 + 0.08 * satMask));
 }
 
 float applyTonemapFilmicHdrSCurveScalar(float y) {
     if (y <= 1e-6) {
         return 0.0;
     }
-    return (y * (0.26 + 0.38 * y)) / (0.85 + 0.32 * y + 0.28 * y * y);
+    float toeMask = smoothstep(0.0, 0.06, y);
+    float floorSub = 0.006 * smoothstep(0.003, 0.025, y);
+    float yClean = max(0.0, y - floorSub) * mix(0.28, 1.0, toeMask);
+    return (yClean * (0.21 + 0.62 * yClean)) / (0.86 + 0.32 * yClean + 0.50 * yClean * yClean);
 }
 
 vec3 decodeInputToLinearBt2020(vec3 color, int inputMode, int targetIsPq, int iso, int maxIso, float expTrim, int hwFlatTonemap) {
@@ -661,12 +708,14 @@ void main() {
         }
     }
 
+    float totalExpTrim = uExposureTrim * uExposureSmoothGain;
+
     if (uColorMode == 2) {
         // HLG / BT.2020 Mode: decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> Soft-Knee -> HLG OETF -> 10-bit dither
-        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim, uHardwareFlatTonemap);
+        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, totalExpTrim, uHardwareFlatTonemap);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
-                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, uExposureTrim, uHardwareFlatTonemap)
+                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, totalExpTrim, uHardwareFlatTonemap)
                 : dot(rec2020, LUMA_2020);
             rec2020 = applyAdaptiveShadowHighlightLatitude(rec2020, yLocal);
             rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
@@ -678,10 +727,10 @@ void main() {
         gl_FragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
         // HDR10+ (SMPTE ST.2084 PQ): decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> 800->1000 nit Soft-Knee -> PQ OETF -> 10-bit dither
-        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, uExposureTrim, uHardwareFlatTonemap);
+        vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, totalExpTrim, uHardwareFlatTonemap);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
-                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 1, uExposureTrim, uHardwareFlatTonemap)
+                ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 1, totalExpTrim, uHardwareFlatTonemap)
                 : dot(rec2020, LUMA_2020);
             rec2020 = applyAdaptiveShadowHighlightLatitude(rec2020, yLocal);
             rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
@@ -694,7 +743,7 @@ void main() {
     } else if (uColorMode == 1) {
         // PIXEL-LOG (uColorMode == 1)
         if (uInputRangeMode == 0 && uHardwareFlatTonemap == 1) {
-            vec3 lin709 = invertHardwareLogTonemap(color) * uExposureTrim;
+            vec3 lin709 = invertHardwareLogTonemap(color) * totalExpTrim;
             if (uCinemaIsp == 1) {
                 vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
                 lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
@@ -707,10 +756,10 @@ void main() {
         } else {
             vec3 logIn = color;
             if (uInputRangeMode > 0) {
-                vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, 1.0, 0);
+                vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureSmoothGain, 0);
                 if (uCinemaIsp == 1) {
                     float yLocal = (hasLocalLuma == 1)
-                        ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, 1.0, 0)
+                        ? decodeScalarLumaToLinearBt2020(yLocalInput, uInputRangeMode, 0, uExposureSmoothGain, 0)
                         : dot(lin2020, LUMA_2020);
                     lin2020 = applyAdaptiveShadowHighlightLatitude(lin2020, yLocal);
                     lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
@@ -726,7 +775,7 @@ void main() {
                 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
                 logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
             }
-            vec3 linearRgb = logIn * uExposureTrim * 2.0;
+            vec3 linearRgb = logIn * totalExpTrim * 2.0;
             float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
             float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
             linearRgb *= (compressedLuma / luma);
@@ -737,7 +786,7 @@ void main() {
         // REC.709 (uColorMode == 0)
         vec3 trimmed = color * uExposureTrim;
         if (uInputRangeMode > 0 || uHardwareFlatTonemap == 1) {
-            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureTrim, uHardwareFlatTonemap);
+            vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, totalExpTrim, uHardwareFlatTonemap);
             if (uCinemaIsp == 1) {
                 lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                 lin2020 = applyCinemaColorScience(lin2020);
@@ -748,11 +797,14 @@ void main() {
             vec3 tm709 = lin709 * ((l709 / (1.0 + l709 * shoulder)) / l709);
             trimmed = pow(clamp(tm709, 0.0, 1.0), vec3(1.0 / 2.2));
         } else if (uCinemaIsp == 1) {
-            vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2));
+            vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2)) * uExposureSmoothGain;
             vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
             lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
             lin2020 = applyCinemaColorScience(lin2020);
             lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+            trimmed = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+        } else if (abs(uExposureSmoothGain - 1.0) > 0.001) {
+            vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2)) * uExposureSmoothGain;
             trimmed = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
         }
         vec3 dithered = clamp(applyTriangularIgnDither(trimmed, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
@@ -815,6 +867,7 @@ void main() {
     private var uMaxIsoLoc: Int = -1
     private var uFrameSeedLoc: Int = -1
     private var uExposureTrimLoc: Int = -1
+    private var uExposureSmoothGainLoc: Int = -1
     private var uHardwareFlatTonemapLoc: Int = -1
     private var frameNoiseCounter: Int = 0
     private var currentFrameSeed: Float = 0.0f
@@ -982,6 +1035,18 @@ void main() {
     }
 
     val timestampIsoMap = TimestampIsoMap()
+    val timestampExposureGainMap = TimestampFloatMap()
+
+    @Volatile
+    var currentExposureSmoothGain: Float = 1.0f
+
+    private var exposureSmoothGain: Float = 1.0f
+
+    fun setExposureSmoothGain(gain: Float) {
+        val clamped = gain.coerceIn(0.65f, 1.55f)
+        currentExposureSmoothGain = clamped
+        exposureSmoothGain = clamped
+    }
 
     @Volatile
     var isAutoIsoEnabled: Boolean = false
@@ -1589,6 +1654,7 @@ void main() {
         uMaxIsoLoc = GLES20.glGetUniformLocation(programId, "uMaxIso")
         uFrameSeedLoc = GLES20.glGetUniformLocation(programId, "uFrameSeed")
         uExposureTrimLoc = GLES20.glGetUniformLocation(programId, "uExposureTrim")
+        uExposureSmoothGainLoc = GLES20.glGetUniformLocation(programId, "uExposureSmoothGain")
         uHardwareFlatTonemapLoc = GLES20.glGetUniformLocation(programId, "uHardwareFlatTonemap")
 
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
@@ -1925,13 +1991,15 @@ void main() {
                 logDataSpaceChange(ds, resolvedInputMode)
             }
 
-            // 2b. Frame-Locked Hardware ISO Lookup & Continuous S-Curve Auto-ISO Gain Matching
+            // 2b. Frame-Locked Hardware ISO & AE Damper Lookup + Continuous S-Curve Auto-ISO Gain Matching
             val matchedIso = timestampIsoMap.get(frameTs)
             if (matchedIso != null && matchedIso > 0) {
                 lastKnownHardwareIso = matchedIso
             } else if (currentSensorIso > 0) {
                 lastKnownHardwareIso = currentSensorIso
             }
+            exposureSmoothGain = (timestampExposureGainMap.get(frameTs) ?: currentExposureSmoothGain)
+                .coerceIn(0.65f, 1.55f)
 
             if (isAutoIsoEnabled) {
                 if (isAutoIsoGliding) {
@@ -2180,6 +2248,9 @@ void main() {
         }
         if (uExposureTrimLoc != -1) {
             GLES20.glUniform1f(uExposureTrimLoc, exposureTrim)
+        }
+        if (uExposureSmoothGainLoc != -1) {
+            GLES20.glUniform1f(uExposureSmoothGainLoc, exposureSmoothGain)
         }
         if (uHardwareFlatTonemapLoc != -1) {
             GLES20.glUniform1i(

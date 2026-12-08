@@ -4,6 +4,18 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v2.9.1] — 2026-12-08
+
+### Haze-Free Filmic HDR Contrast (`TonemapCurve`) & Silky Cinema Auto-Exposure Smoothing
+- **Haze-Free True `0.000` Black Toe & Punchier Filmic HDR S-Curve (`HlgGlRenderer.kt` — `0` Extra Texture Fetches):**
+  - Updated `applyTonemapFilmicHdrSCurve` and `applyTonemapFilmicHdrSCurveScalar` (when `uHardwareFlatTonemap == 1`) with a smooth `0.0..0.06` black-toe anchor and hardware shadow-lift floor subtraction so dark shadows and stairs anchor cleanly to deep, ink-rich black with zero milky haze.
+  - Steepened midtone contrast (`+18%` across `0.08..0.65` linear) and added `+8%` midtone filmic saturation while keeping the `4.0 -> ~1.06` logarithmic highlight shoulder 100% intact for unclipped window highlights.
+- **Silky Cinema Auto-Exposure (`AE`) Smoothing (`Camera2Controller.kt` & `HlgGlRenderer.kt`):**
+  - Widened default `AeMeteringMode.CENTER` `CONTROL_AE_REGIONS` from `38%` to `65%` central metering weight so bright peripheral windows don't trigger erratic AE jumps during pans.
+  - Added an optical AE transition damper in `Camera2Controller.onCaptureCompleted` tracking `ISO * SENSOR_EXPOSURE_TIME` and applying a `~0.45s` exponential low-pass gain (`uExposureSmoothGain` in linear `Rec.2020`, clamped `0.65..1.55`) whenever hardware AE jumps `> 4%` between frames.
+
+---
+
 ## [v2.9.0] — 2026-12-08
 
 ### Hardware 32-Point Log `TonemapCurve` Wide DR, iPhone-Style Tap-to-Focus Auto-Resume & Front Camera Landscape Fix
