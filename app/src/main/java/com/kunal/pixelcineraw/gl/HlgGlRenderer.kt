@@ -17,6 +17,7 @@ import com.kunal.pixelcineraw.camera.HistogramData
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.IntBuffer
 
 /**
  * High-performance OpenGL ES Cinema Render Pipeline (mcpro24fps architecture).
@@ -124,12 +125,12 @@ class HlgGlRenderer(private val context: Context? = null) {
             1.0f, 1.0f,
         )
 
-        private const val VERTEX_SHADER_CODE = """
+        private const val VERTEX_SHADER_CODE = """#version 300 es
 uniform mat4 uSTMatrix;
 uniform mat4 uAspectMatrix;
-attribute vec4 aPosition;
-attribute vec4 aTextureCoord;
-varying vec2 vTextureCoord;
+in vec4 aPosition;
+in vec4 aTextureCoord;
+out vec2 vTextureCoord;
 
 void main() {
     gl_Position = aPosition;
@@ -159,16 +160,17 @@ void main() {
 }
 """
 
-        private const val FRAGMENT_SHADER_CODE = """
-#extension GL_OES_EGL_image_external : require
-#extension GL_OES_standard_derivatives : enable
+        private const val FRAGMENT_SHADER_CODE = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 
 uniform samplerExternalOES sTexture;
+uniform highp sampler3D uLut3D;
 uniform int uColorMode; // 0 = REC.709, 1 = PIXEL-LOG, 2 = HLG / BT.2020, 3 = HDR10+ PQ
 uniform int uInputRangeMode; // 0 = STANDARD Rec.709, 1 = BT.2020 HLG10, 2 = BT.2020 PQ
 uniform int uFalseColor; // 0 = off, 1 = on
-uniform int uLutPreset;  // 0 = off, 1 = REC.709 PRO, 2 = KODAK 2383, 3 = TEAL & ORANGE
+uniform int uLutPreset;  // 0 = off, 1..7 = Cinema 33x33x33 3D LUT
+uniform float uLutIntensity; // 0.0 .. 1.0 (0.50 / 0.75 / 1.00)
 uniform int uDeband;     // 0 = off (pure single-pass), 1 = on (2-tap diagonal jittered sky smoothing)
 uniform int uCinemaIsp;  // 0 = off, 1 = on (lightweight single-tap ISP + color science + sub-0.028 neutralizer)
 uniform int uIso;        // Live hardware SENSOR_SENSITIVITY for smooth ISO-scaled ISP behavior
@@ -178,7 +180,8 @@ uniform vec2 uTexelSize;
 uniform float uExposureTrim;
 uniform float uExposureSmoothGain; // Optical AE low-pass transition damper (0.65..1.55)
 uniform int uHardwareFlatTonemap; // 0 = off, 1 = 32-pt hardware log TonemapCurve active
-varying vec2 vTextureCoord;
+in vec2 vTextureCoord;
+out vec4 fragColor;
 
 // Rec.709 to Rec.2020 3x3 color conversion matrix (column-major in GLSL)
 const mat3 REC709_TO_REC2020 = mat3(
@@ -283,34 +286,21 @@ vec3 applyHdrPhotographicHighlightRollOff(vec3 rec2020) {
 }
 
 
-// LUT 1: Rec.709 Pro (broadcast saturation & contrast)
-vec3 applyRec709Pro(vec3 color) {
-    vec3 c = pow(max(color, vec3(0.0)), vec3(0.95));
-    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = mix(vec3(luma), c, 1.15);
-    return clamp(c, 0.0, 1.0);
-}
-
-// LUT 2: Kodak 2383 Film Print (warm highlights, deep blacks, subtractive film dye response)
-vec3 applyKodak2383(vec3 color) {
-    vec3 c = color;
-    c = c * c * (3.0 - 2.0 * c);
-    c.r = pow(max(0.0, c.r), 0.92);
-    c.g = pow(max(0.0, c.g), 0.98);
-    c.b = pow(max(0.0, c.b), 1.08);
-    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = mix(vec3(luma), c, 1.25);
-    return clamp(c, 0.0, 1.0);
-}
-
-// LUT 3: Cinema Teal & Orange (blockbuster skin tone isolation)
-vec3 applyCinemaTeal(vec3 color) {
-    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    vec3 teal = vec3(0.0, 0.12, 0.22) * (1.0 - luma);
-    vec3 orange = vec3(0.22, 0.10, 0.0) * luma;
-    vec3 c = clamp(color + orange - teal, 0.0, 1.0);
-    c = c * c * (3.0 - 2.0 * c);
-    return clamp(c, 0.0, 1.0);
+// Hardware 33x33x33 GL_TEXTURE_3D Trilinear Cinema LUT in perceptual Rec.709 space.
+// Preserves > 1.0 HDR specular headroom cleanly in HDR10+ / HLG10 so 1000-nit highlights never clip.
+vec3 applyCinema3DLutLinear709(vec3 lin709, float intensity) {
+    vec3 safeLin = max(lin709, vec3(0.0));
+    float peak = max(safeLin.r, max(safeLin.g, safeLin.b));
+    if (peak <= 1e-6) {
+        return vec3(0.0);
+    }
+    float hdrScale = max(1.0, peak);
+    vec3 baseLin = safeLin / hdrScale;
+    vec3 percIn = pow(clamp(baseLin, 0.0, 1.0), vec3(1.0 / 2.2));
+    vec3 lutCoord = percIn * (32.0 / 33.0) + (0.5 / 33.0);
+    vec3 lutOutPerc = texture(uLut3D, lutCoord).rgb;
+    vec3 gradedLin = pow(max(lutOutPerc, vec3(0.0)), vec3(2.2)) * hdrScale;
+    return max(vec3(0.0), mix(safeLin, gradedLin, intensity));
 }
 
 // Arri-Style False Color Luminance Mapping
@@ -343,8 +333,8 @@ vec3 applyDebandFast(samplerExternalOES tex, vec2 uv, vec2 texelSize, vec3 cente
     vec2 dir = vec2(cos(rot), sin(rot));
     vec2 offset = dir * (6.0 * texelSize);
 
-    vec3 s1 = texture2D(tex, uv + offset).rgb;
-    vec3 s2 = texture2D(tex, uv - offset).rgb;
+    vec3 s1 = texture(tex, uv + offset).rgb;
+    vec3 s2 = texture(tex, uv - offset).rgb;
 
     vec3 diff1 = abs(center - s1);
     vec3 diff2 = abs(center - s2);
@@ -561,7 +551,6 @@ vec3 applyAdaptiveShadowHighlightLatitude(vec3 rec2020, float yLocal) {
 vec3 applyDerivativeMicroClarity(vec3 rec2020, vec2 fragCoord, int iso, int maxIso) {
     float yLin = dot(rec2020, LUMA_2020);
     float yPerc = sqrt(max(yLin, 0.0));
-#ifdef GL_OES_standard_derivatives
     float dx = dFdx(yPerc);
     float dy = dFdy(yPerc);
     if (yLin <= 0.018) {
@@ -583,9 +572,6 @@ vec3 applyDerivativeMicroClarity(vec3 rec2020, vec2 fragCoord, int iso, int maxI
     float ySharpPerc = max(0.0, yPerc + clampedDetail * edgeGate * lumaGate * isoClarityScale);
     float ySharpLin = ySharpPerc * ySharpPerc;
     return max(vec3(0.0), rec2020 * (ySharpLin / max(yLin, 1e-6)));
-#else
-    return rec2020;
-#endif
 }
 
 // Cinema Color Science in linear Rec.2020 space (prior to PQ / HLG / PIXEL-LOG OETF encoding):
@@ -666,7 +652,7 @@ vec3 applyCinemaColorScience(vec3 rec2020) {
 }
 
 void main() {
-    vec4 src = texture2D(sTexture, vTextureCoord);
+    vec4 src = texture(sTexture, vTextureCoord);
     vec3 color = src.rgb;
 
     if (uDeband == 1) {
@@ -687,17 +673,8 @@ void main() {
         hasLocalLuma = 1;
     }
 
-    // 3D LUT Simulation pass
-    if (uLutPreset == 1) {
-        color = applyRec709Pro(color);
-    } else if (uLutPreset == 2) {
-        color = applyKodak2383(color);
-    } else if (uLutPreset == 3) {
-        color = applyCinemaTeal(color);
-    }
-
     if (uFalseColor == 1) {
-        gl_FragColor = vec4(applyFalseColor(color, uInputRangeMode), 1.0);
+        fragColor = vec4(applyFalseColor(color, uInputRangeMode), 1.0);
         return;
     }
 
@@ -711,7 +688,7 @@ void main() {
     float totalExpTrim = uExposureTrim * uExposureSmoothGain;
 
     if (uColorMode == 2) {
-        // HLG / BT.2020 Mode: decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> Soft-Knee -> HLG OETF -> 10-bit dither
+        // HLG / BT.2020 Mode: decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> 3D LUT (HDR-safe) -> Soft-Knee -> HLG OETF -> 10-bit dither
         vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, totalExpTrim, uHardwareFlatTonemap);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
@@ -721,12 +698,17 @@ void main() {
             rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
             rec2020 = applyCinemaColorScience(rec2020);
         }
+        if (uLutPreset > 0 && uLutIntensity > 0.001) {
+            vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * rec2020);
+            lin709 = applyCinema3DLutLinear709(lin709, uLutIntensity);
+            rec2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
+        }
         rec2020 = applyHdrPhotographicHighlightRollOff(rec2020);
         vec3 hlgRgb = clamp(encodeHlg(rec2020), 0.0, 1.0);
         hlgRgb = clamp(applyTriangularIgnDither(hlgRgb, gl_FragCoord.xy, 0.5 / 1023.0), 0.0, 1.0);
-        gl_FragColor = vec4(hlgRgb, 1.0);
+        fragColor = vec4(hlgRgb, 1.0);
     } else if (uColorMode == 3) {
-        // HDR10+ (SMPTE ST.2084 PQ): decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> 800->1000 nit Soft-Knee -> PQ OETF -> 10-bit dither
+        // HDR10+ (SMPTE ST.2084 PQ): decode -> Filmic HDR Latitude -> Derivative Micro-Clarity -> Cinema Color Science -> 3D LUT (HDR-safe) -> 800->1000 nit Soft-Knee -> PQ OETF -> 10-bit dither
         vec3 rec2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 1, uIso, uMaxIso, totalExpTrim, uHardwareFlatTonemap);
         if (uCinemaIsp == 1) {
             float yLocal = (hasLocalLuma == 1)
@@ -736,10 +718,15 @@ void main() {
             rec2020 = applyDerivativeMicroClarity(rec2020, gl_FragCoord.xy, uIso, uMaxIso);
             rec2020 = applyCinemaColorScience(rec2020);
         }
+        if (uLutPreset > 0 && uLutIntensity > 0.001) {
+            vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * rec2020);
+            lin709 = applyCinema3DLutLinear709(lin709, uLutIntensity);
+            rec2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
+        }
         rec2020 = applyHdrPhotographicHighlightRollOff(rec2020);
         vec3 pqRgb = clamp(encodePq(rec2020), 0.0, 1.0);
         pqRgb = clamp(applyTriangularIgnDither(pqRgb, gl_FragCoord.xy, 0.5 / 1023.0), 0.0, 1.0);
-        gl_FragColor = vec4(pqRgb, 1.0);
+        fragColor = vec4(pqRgb, 1.0);
     } else if (uColorMode == 1) {
         // PIXEL-LOG (uColorMode == 1)
         if (uInputRangeMode == 0 && uHardwareFlatTonemap == 1) {
@@ -750,11 +737,26 @@ void main() {
                 lin2020 = applyCinemaColorScience(lin2020);
                 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
             }
-            vec3 flatLog = clamp(encodeHardwareLogTonemap(lin709), 0.0, 1.0);
-            vec3 dithered = clamp(applyTriangularIgnDither(flatLog, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
-            gl_FragColor = vec4(dithered, 1.0);
+            if (uLutPreset > 0 && uLutIntensity > 0.001) {
+                lin709 = applyCinema3DLutLinear709(lin709, uLutIntensity);
+                float peakL = max(lin709.r, max(lin709.g, lin709.b));
+                if (peakL > 0.85) {
+                    float over = peakL - 0.85;
+                    float rolled = 0.85 + (0.15 * over) / (0.15 + over * 0.65);
+                    lin709 *= (rolled / peakL);
+                }
+                vec3 mon = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+                vec3 dithered = clamp(applyTriangularIgnDither(mon, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
+                fragColor = vec4(dithered, 1.0);
+            } else {
+                vec3 flatLog = clamp(encodeHardwareLogTonemap(lin709), 0.0, 1.0);
+                vec3 dithered = clamp(applyTriangularIgnDither(flatLog, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
+                fragColor = vec4(dithered, 1.0);
+            }
         } else {
             vec3 logIn = color;
+            vec3 cachedLin709 = vec3(0.0);
+            int hasCachedLin709 = 0;
             if (uInputRangeMode > 0) {
                 vec3 lin2020 = decodeInputToLinearBt2020(color, uInputRangeMode, 0, uIso, uMaxIso, uExposureSmoothGain, 0);
                 if (uCinemaIsp == 1) {
@@ -765,22 +767,40 @@ void main() {
                     lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                     lin2020 = applyCinemaColorScience(lin2020);
                 }
-                vec3 lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
-                logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+                cachedLin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+                hasCachedLin709 = 1;
+                logIn = pow(clamp(cachedLin709, 0.0, 1.0), vec3(1.0 / 2.2));
             } else if (uCinemaIsp == 1) {
                 vec3 lin709 = pow(max(vec3(0.0), color), vec3(2.2));
                 vec3 lin2020 = max(vec3(0.0), REC709_TO_REC2020 * lin709);
                 lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
                 lin2020 = applyCinemaColorScience(lin2020);
-                lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
-                logIn = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+                cachedLin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+                hasCachedLin709 = 1;
+                logIn = pow(clamp(cachedLin709, 0.0, 1.0), vec3(1.0 / 2.2));
             }
-            vec3 linearRgb = logIn * totalExpTrim * 2.0;
-            float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
-            float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
-            linearRgb *= (compressedLuma / luma);
-            vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
-            gl_FragColor = vec4(dithered, 1.0);
+            if (uLutPreset > 0 && uLutIntensity > 0.001) {
+                vec3 lin709 = (hasCachedLin709 == 1)
+                    ? cachedLin709 * ((uInputRangeMode > 0) ? uExposureTrim : totalExpTrim)
+                    : pow(max(vec3(0.0), logIn), vec3(2.2)) * totalExpTrim;
+                lin709 = applyCinema3DLutLinear709(lin709, uLutIntensity);
+                float peakL = max(lin709.r, max(lin709.g, lin709.b));
+                if (peakL > 0.85) {
+                    float over = peakL - 0.85;
+                    float rolled = 0.85 + (0.15 * over) / (0.15 + over * 0.65);
+                    lin709 *= (rolled / peakL);
+                }
+                vec3 mon = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+                vec3 dithered = clamp(applyTriangularIgnDither(mon, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
+                fragColor = vec4(dithered, 1.0);
+            } else {
+                vec3 linearRgb = logIn * totalExpTrim * 2.0;
+                float luma = max(dot(linearRgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+                float compressedLuma = (luma / (1.0 + luma * 0.35)) * 1.35;
+                linearRgb *= (compressedLuma / luma);
+                vec3 dithered = clamp(applyTriangularIgnDither(linearRgb, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
+                fragColor = vec4(dithered, 1.0);
+            }
         }
     } else {
         // REC.709 (uColorMode == 0)
@@ -795,6 +815,9 @@ void main() {
             float l709 = max(dot(lin709, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
             float shoulder = (uHardwareFlatTonemap == 1) ? 0.35 : 1.0;
             vec3 tm709 = lin709 * ((l709 / (1.0 + l709 * shoulder)) / l709);
+            if (uLutPreset > 0 && uLutIntensity > 0.001) {
+                tm709 = applyCinema3DLutLinear709(tm709, uLutIntensity);
+            }
             trimmed = pow(clamp(tm709, 0.0, 1.0), vec3(1.0 / 2.2));
         } else if (uCinemaIsp == 1) {
             vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2)) * uExposureSmoothGain;
@@ -802,13 +825,19 @@ void main() {
             lin2020 = applyDerivativeMicroClarity(lin2020, gl_FragCoord.xy, uIso, uMaxIso);
             lin2020 = applyCinemaColorScience(lin2020);
             lin709 = max(vec3(0.0), REC2020_TO_REC709 * lin2020);
+            if (uLutPreset > 0 && uLutIntensity > 0.001) {
+                lin709 = applyCinema3DLutLinear709(lin709, uLutIntensity);
+            }
             trimmed = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
-        } else if (abs(uExposureSmoothGain - 1.0) > 0.001) {
+        } else if ((uLutPreset > 0 && uLutIntensity > 0.001) || abs(uExposureSmoothGain - 1.0) > 0.001) {
             vec3 lin709 = pow(max(vec3(0.0), trimmed), vec3(2.2)) * uExposureSmoothGain;
+            if (uLutPreset > 0 && uLutIntensity > 0.001) {
+                lin709 = applyCinema3DLutLinear709(lin709, uLutIntensity);
+            }
             trimmed = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
         }
         vec3 dithered = clamp(applyTriangularIgnDither(trimmed, gl_FragCoord.xy, 0.25 / 255.0), 0.0, 1.0);
-        gl_FragColor = vec4(dithered, 1.0);
+        fragColor = vec4(dithered, 1.0);
     }
 }
 """
@@ -856,11 +885,13 @@ void main() {
     private var uSTMatrixLoc: Int = -1
     private var uAspectMatrixLoc: Int = -1
     private var sTextureLoc: Int = -1
+    private var uLut3DLoc: Int = -1
     private var uTexelSizeLoc: Int = -1
     private var uColorModeLoc: Int = -1
     private var uInputRangeModeLoc: Int = -1
     private var uFalseColorLoc: Int = -1
     private var uLutPresetLoc: Int = -1
+    private var uLutIntensityLoc: Int = -1
     private var uDebandLoc: Int = -1
     private var uCinemaIspLoc: Int = -1
     private var uIsoLoc: Int = -1
@@ -871,6 +902,14 @@ void main() {
     private var uHardwareFlatTonemapLoc: Int = -1
     private var frameNoiseCounter: Int = 0
     private var currentFrameSeed: Float = 0.0f
+
+    // 33x33x33 Hardware GL_TEXTURE_3D LUT State
+    private var lut3DTextureId: Int = 0
+    private var uploadedLutPreset: CinemaLutPreset = CinemaLutPreset.OFF
+    private var uploadedCustomCubeVersion: Int = 0
+    private val lutUploadBuffer: IntBuffer = ByteBuffer.allocateDirect(
+        CinemaLutEngine.LUT_SIZE * CinemaLutEngine.LUT_SIZE * CinemaLutEngine.LUT_SIZE * 4
+    ).order(ByteOrder.nativeOrder()).asIntBuffer()
 
     // Single-Pass 10-bit GL_RGB10_A2 FBO & Pass-Through Blit Shader
     private var blitProgramId: Int = 0
@@ -964,12 +1003,30 @@ void main() {
         private set
 
     @Volatile
-    var currentLutPreset: Int = 0 // 0 = OFF, 1 = REC709_NATURAL, 2 = KODAK_2383, 3 = CINEMA_TEAL
+    var currentLutPresetEnum: CinemaLutPreset = CinemaLutPreset.OFF
+        private set
+
+    @Volatile
+    var currentLutPreset: Int = 0 // 0 = OFF, 1..7 = CinemaLutPreset.shaderId
+        private set
+
+    @Volatile
+    var isLutPreviewVisible: Boolean = false
+        private set
+
+    @Volatile
+    var lutIntensity: Float = 1.0f
         private set
 
     @Volatile
     var isLutBakeEnabled: Boolean = false
         private set
+
+    @Volatile
+    private var customCubeLutPacked: IntArray? = null
+
+    @Volatile
+    private var customCubeVersion: Int = 0
 
     @Volatile
     var anamorphicScale: Float = 1.0f
@@ -998,8 +1055,38 @@ void main() {
         isFalseColorEnabled = enabled
     }
 
+    fun setCinemaLut(preset: CinemaLutPreset, showPreview: Boolean = preset != CinemaLutPreset.OFF) {
+        if (preset != CinemaLutPreset.OFF) {
+            customCubeLutPacked = null
+        }
+        currentLutPresetEnum = preset
+        currentLutPreset = preset.shaderId
+        isLutPreviewVisible = showPreview
+    }
+
     fun setLutPreset(preset: Int) {
-        currentLutPreset = preset
+        val resolved = CinemaLutPreset.entries.firstOrNull { it.shaderId == preset } ?: CinemaLutPreset.OFF
+        setCinemaLut(resolved, showPreview = resolved != CinemaLutPreset.OFF)
+    }
+
+    fun setLutPreviewEnabled(enabled: Boolean) {
+        isLutPreviewVisible = enabled
+    }
+
+    fun setLutIntensity(intensity: Float) {
+        lutIntensity = intensity.coerceIn(0.0f, 1.0f)
+    }
+
+    fun setCustomCubeLut(cube: CubeLut?) {
+        if (cube == null) {
+            customCubeLutPacked = null
+            return
+        }
+        customCubeLutPacked = CinemaLutEngine.buildPackedLutFromCube(cube)
+        customCubeVersion++
+        currentLutPresetEnum = CinemaLutPreset.MODERN_CINE
+        currentLutPreset = 8
+        isLutPreviewVisible = true
     }
 
     fun setLutBakeEnabled(enabled: Boolean) {
@@ -1383,6 +1470,7 @@ void main() {
                     initEGL()
                     initShaders()
                     initOesTexture(sW, sH)
+                    initLut3DTexture()
                     isReady = true
                     Log.i(TAG, "HlgGlRenderer initialized successfully (${sW}x$sH, standard 8-bit RGBA8888)")
                 }
@@ -1643,11 +1731,13 @@ void main() {
         uSTMatrixLoc = GLES20.glGetUniformLocation(programId, "uSTMatrix")
         uAspectMatrixLoc = GLES20.glGetUniformLocation(programId, "uAspectMatrix")
         sTextureLoc = GLES20.glGetUniformLocation(programId, "sTexture")
+        uLut3DLoc = GLES20.glGetUniformLocation(programId, "uLut3D")
         uColorModeLoc = GLES20.glGetUniformLocation(programId, "uColorMode")
         uInputRangeModeLoc = GLES20.glGetUniformLocation(programId, "uInputRangeMode")
         uTexelSizeLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
         uFalseColorLoc = GLES20.glGetUniformLocation(programId, "uFalseColor")
         uLutPresetLoc = GLES20.glGetUniformLocation(programId, "uLutPreset")
+        uLutIntensityLoc = GLES20.glGetUniformLocation(programId, "uLutIntensity")
         uDebandLoc = GLES20.glGetUniformLocation(programId, "uDeband")
         uCinemaIspLoc = GLES20.glGetUniformLocation(programId, "uCinemaIsp")
         uIsoLoc = GLES20.glGetUniformLocation(programId, "uIso")
@@ -1723,6 +1813,101 @@ void main() {
 
         inputSurface = Surface(surfaceTexture)
         Log.i(TAG, "Created SurfaceTexture with buffer size ${width}x$height, inputSurface.isValid=${inputSurface?.isValid}")
+    }
+
+    private fun initLut3DTexture() {
+        val textures = IntArray(1)
+        GLES30.glGenTextures(1, textures, 0)
+        lut3DTextureId = textures[0]
+        if (lut3DTextureId == 0) {
+            Log.w(TAG, "Failed to allocate GL_TEXTURE_3D handle")
+            return
+        }
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+
+        val initialPreset = if (currentLutPresetEnum != CinemaLutPreset.OFF) {
+            currentLutPresetEnum
+        } else {
+            CinemaLutPreset.MODERN_CINE
+        }
+        val packed = CinemaLutEngine.getOrBuildPackedLut(initialPreset)
+        lutUploadBuffer.clear()
+        lutUploadBuffer.put(packed)
+        lutUploadBuffer.position(0)
+
+        val n = CinemaLutEngine.LUT_SIZE
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D,
+            0,
+            GLES30.GL_RGB10_A2,
+            n,
+            n,
+            n,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
+            lutUploadBuffer
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        val err = GLES20.glGetError()
+        uploadedLutPreset = initialPreset
+        Log.i(TAG, "Initialized 33x33x33 GL_TEXTURE_3D (texId=$lut3DTextureId, preset=${initialPreset.label}, glError=0x${Integer.toHexString(err)})")
+    }
+
+    private fun ensureLut3DUploaded() {
+        if (lut3DTextureId == 0) return
+        val customPacked = customCubeLutPacked
+        val targetPreset = currentLutPresetEnum
+        if (customPacked != null) {
+            if (uploadedCustomCubeVersion == customCubeVersion) return
+            lutUploadBuffer.clear()
+            lutUploadBuffer.put(customPacked)
+            lutUploadBuffer.position(0)
+            val n = CinemaLutEngine.LUT_SIZE
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
+            GLES30.glTexSubImage3D(
+                GLES30.GL_TEXTURE_3D,
+                0,
+                0, 0, 0,
+                n, n, n,
+                GLES30.GL_RGBA,
+                GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
+                lutUploadBuffer
+            )
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+            val err = GLES20.glGetError()
+            uploadedCustomCubeVersion = customCubeVersion
+            Log.i(TAG, "Uploaded custom 33x33x33 GL_TEXTURE_3D LUT (v$customCubeVersion, glError=0x${Integer.toHexString(err)})")
+            return
+        }
+
+        if (targetPreset == CinemaLutPreset.OFF || targetPreset == uploadedLutPreset) return
+        val packed = CinemaLutEngine.getOrBuildPackedLut(targetPreset)
+        lutUploadBuffer.clear()
+        lutUploadBuffer.put(packed)
+        lutUploadBuffer.position(0)
+
+        val n = CinemaLutEngine.LUT_SIZE
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
+        GLES30.glTexSubImage3D(
+            GLES30.GL_TEXTURE_3D,
+            0,
+            0, 0, 0,
+            n, n, n,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
+            lutUploadBuffer
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        val err = GLES20.glGetError()
+        uploadedLutPreset = targetPreset
+        Log.i(TAG, "Uploaded 33x33x33 GL_TEXTURE_3D LUT: ${targetPreset.label} (glError=0x${Integer.toHexString(err)})")
     }
 
     /**
@@ -2040,12 +2225,16 @@ void main() {
             val h = if (queryHeight[0] > 0) queryHeight[0] else previewHeight
             val effectiveRotation = resolveEffectivePreviewRotation(w, h, displayRotation)
 
-            val effectivePreviewLut = if (currentColorMode == 2 || currentColorMode == 3) 0 else currentLutPreset
-            val effectiveEncoderLut = if (currentColorMode == 2 || currentColorMode == 3) {
-                0
+            val activeLutId = if (isLutPreviewVisible && currentLutPreset > 0) {
+                currentLutPreset
             } else {
-                if (isLutBakeEnabled) currentLutPreset else 0
+                0
             }
+            if (activeLutId > 0) {
+                ensureLut3DUploaded()
+            }
+            val effectivePreviewLut = activeLutId
+            val effectiveEncoderLut = if (isLutBakeEnabled) activeLutId else 0
             val canUseSinglePassFbo = eSurf != null &&
                 eSurf != EGL14.EGL_NO_SURFACE &&
                 !isFalseColorEnabled &&
@@ -2226,6 +2415,9 @@ void main() {
         if (uLutPresetLoc != -1) {
             GLES20.glUniform1i(uLutPresetLoc, lutPreset)
         }
+        if (uLutIntensityLoc != -1) {
+            GLES20.glUniform1f(uLutIntensityLoc, lutIntensity)
+        }
         if (uDebandLoc != -1) {
             GLES20.glUniform1i(uDebandLoc, if (isDebandEnabled) 1 else 0)
         }
@@ -2265,6 +2457,15 @@ void main() {
             GLES20.glUniform1i(sTextureLoc, 0)
         }
 
+        if (lutPreset > 0 && lut3DTextureId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
+            if (uLut3DLoc != -1) {
+                GLES20.glUniform1i(uLut3DLoc, 1)
+            }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        }
+
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
 
@@ -2275,6 +2476,10 @@ void main() {
 
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTextureCoordLoc)
+        if (lutPreset > 0 && lut3DTextureId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
 
@@ -2489,6 +2694,11 @@ void main() {
                 if (oesTextureId != 0) {
                     GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
                     oesTextureId = 0
+                }
+
+                if (lut3DTextureId != 0) {
+                    GLES20.glDeleteTextures(1, intArrayOf(lut3DTextureId), 0)
+                    lut3DTextureId = 0
                 }
 
                 surfaceTexture?.release()

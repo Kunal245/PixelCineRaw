@@ -750,13 +750,8 @@ class Camera2Controller(
                 it.maxSensorIso = minOf(_state.value.autoIsoCap.toFloat(), activeRange.upper.toFloat())
                 it.setSensorMaxIso(getActiveSensorMaxAnalogIso())
                 it.setDeband(_state.value.isDebandEnabled)
-                val lutMode = when (_state.value.lutPreset) {
-                    LutPreset.OFF -> 0
-                    LutPreset.REC709_NATURAL -> 1
-                    LutPreset.KODAK_2383 -> 2
-                    LutPreset.CINEMA_TEAL -> 3
-                }
-                it.setLutPreset(lutMode)
+                it.setCinemaLut(_state.value.lutPreset, _state.value.showLutPreview)
+                it.setLutIntensity(_state.value.lutIntensity)
                 it.setLutBakeEnabled(_state.value.isLutBakeEnabled)
                 it.setCinemaIspEnabled(_state.value.ispMode == IspMode.CINEMA)
                 hlgGlRenderer = it
@@ -2025,6 +2020,9 @@ class Camera2Controller(
         activeTapMeteringRect = null
         resetAeExposureDamper()
         hlgGlRenderer?.setCinemaIspEnabled(defaultState.ispMode == IspMode.CINEMA)
+        hlgGlRenderer?.setCinemaLut(defaultState.lutPreset, defaultState.showLutPreview)
+        hlgGlRenderer?.setLutIntensity(defaultState.lutIntensity)
+        hlgGlRenderer?.setLutBakeEnabled(defaultState.isLutBakeEnabled)
         hlgGlRenderer?.setHardwareFlatTonemap(shouldUseHardwareFlatTonemap(spec, defaultState))
         selectLens(defaultState.selectedLens)
         createAndSetRepeatingRequest()
@@ -2793,7 +2791,16 @@ class Camera2Controller(
         persistState()
     }
     fun toggleLutPreview() {
-        _state.update { it.copy(showLutPreview = !it.showLutPreview) }
+        val current = _state.value
+        val nextShow = !current.showLutPreview
+        val nextPreset = if (nextShow && current.lutPreset == LutPreset.OFF) {
+            com.kunal.pixelcineraw.gl.CinemaLutPreset.MODERN_CINE
+        } else {
+            current.lutPreset
+        }
+        _state.update { it.copy(showLutPreview = nextShow, lutPreset = nextPreset) }
+        hlgGlRenderer?.setCinemaLut(nextPreset, showPreview = nextShow)
+        hlgGlRenderer?.setLutPreviewEnabled(nextShow)
         persistState()
     }
     fun setFrameGuide(guide: FrameGuide) {
@@ -3102,14 +3109,33 @@ class Camera2Controller(
     }
 
     fun setLutPreset(preset: LutPreset) {
-        _state.update { it.copy(lutPreset = preset, showLutPreview = preset != LutPreset.OFF) }
-        val mode = when (preset) {
-            LutPreset.OFF -> 0
-            LutPreset.REC709_NATURAL -> 1
-            LutPreset.KODAK_2383 -> 2
-            LutPreset.CINEMA_TEAL -> 3
+        _state.update {
+            it.copy(
+                lutPreset = preset,
+                showLutPreview = preset != LutPreset.OFF,
+                customLutFileName = null
+            )
         }
-        hlgGlRenderer?.setLutPreset(mode)
+        hlgGlRenderer?.setCinemaLut(preset, showPreview = preset != LutPreset.OFF)
+        persistState()
+    }
+
+    fun setLutIntensity(intensity: Float) {
+        val clamped = intensity.coerceIn(0.0f, 1.0f)
+        _state.update { it.copy(lutIntensity = clamped) }
+        hlgGlRenderer?.setLutIntensity(clamped)
+        persistState()
+    }
+
+    fun setCustomCubeLut(cube: com.kunal.pixelcineraw.gl.CubeLut) {
+        _state.update {
+            it.copy(
+                lutPreset = com.kunal.pixelcineraw.gl.CinemaLutPreset.MODERN_CINE,
+                showLutPreview = true,
+                customLutFileName = cube.title
+            )
+        }
+        hlgGlRenderer?.setCustomCubeLut(cube)
         persistState()
     }
 

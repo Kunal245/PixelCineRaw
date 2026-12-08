@@ -797,6 +797,7 @@ private fun CinemaActiveDialScrubber(
             QuickLutSelectorTray(
                 state = state,
                 onSelectPreset = { preset -> viewModel.cameraController.setLutPreset(preset) },
+                onSelectIntensity = { intensity -> viewModel.cameraController.setLutIntensity(intensity) },
                 onToggleBake = { viewModel.cameraController.setLutBakeEnabled(!state.isLutBakeEnabled) },
                 onClose = onClose
             )
@@ -818,9 +819,13 @@ private fun CinemaActiveDialScrubber(
 private fun QuickLutSelectorTray(
     state: CinemaState,
     onSelectPreset: (LutPreset) -> Unit,
+    onSelectIntensity: (Float) -> Unit,
     onToggleBake: () -> Unit,
     onClose: () -> Unit
 ) {
+    val activePreset = if (state.showLutPreview) state.lutPreset else LutPreset.OFF
+    val intensityLevels = listOf(0.50f to "50%", 0.75f to "75%", 1.00f to "100%")
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -834,22 +839,27 @@ private fun QuickLutSelectorTray(
                 )
             }
             .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Text(
-                    text = "3D LUT ENGINE",
+                    text = "3D LUT",
                     color = CinemaAmber,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Black,
                     fontFamily = FontFamily.Monospace,
                     letterSpacing = 0.08.sp
                 )
+
+                // Burn-In vs Preview-Only toggle
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
@@ -866,15 +876,46 @@ private fun QuickLutSelectorTray(
                             )
                         }
                         .clickable(onClick = onToggleBake)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        text = if (state.isLutBakeEnabled) "BAKE: ON" else "PREVIEW ONLY",
+                        text = if (state.isLutBakeEnabled) "BURN-IN" else "PREVIEW ONLY",
                         color = if (state.isLutBakeEnabled) CinemaObsidian else CinemaWhite,
                         fontSize = 8.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
+                }
+
+                // Intensity chips: 50% / 75% / 100%
+                intensityLevels.forEach { (value, label) ->
+                    val isIntSelected = abs(state.lutIntensity - value) < 0.05f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .drawBehind {
+                                val r = CornerRadius(7.dp.toPx())
+                                drawRoundRect(
+                                    color = if (isIntSelected) CinemaAmber.copy(alpha = 0.22f) else Color(0x4D000000),
+                                    cornerRadius = r
+                                )
+                                drawRoundRect(
+                                    color = if (isIntSelected) CinemaAmber.copy(alpha = 0.85f) else CinemaSpecularBottom,
+                                    cornerRadius = r,
+                                    style = Stroke(0.5.dp.toPx())
+                                )
+                            }
+                            .clickable { onSelectIntensity(value) }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (isIntSelected) CinemaAmber else CinemaWhite.copy(alpha = 0.78f),
+                            fontSize = 8.5.sp,
+                            fontWeight = if (isIntSelected) FontWeight.Black else FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
                 }
             }
 
@@ -895,7 +936,7 @@ private fun QuickLutSelectorTray(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             LutPreset.entries.forEach { preset ->
-                val isSelected = state.lutPreset == preset && (preset == LutPreset.OFF || state.showLutPreview)
+                val isSelected = activePreset == preset
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
@@ -924,6 +965,16 @@ private fun QuickLutSelectorTray(
                     )
                 }
             }
+        }
+
+        if (activePreset != LutPreset.OFF) {
+            Text(
+                text = state.customLutFileName?.let { "Custom .cube: $it" } ?: activePreset.description,
+                color = CinemaWhite.copy(alpha = 0.68f),
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1
+            )
         }
     }
 }

@@ -90,6 +90,7 @@ data class CinemaState(
     val zebraIreThreshold: Int = 95, // 70 to 100%
     val showLutPreview: Boolean = false,
     val lutPreset: LutPreset = LutPreset.OFF,
+    val lutIntensity: Float = 1.0f,
     val isLutBakeEnabled: Boolean = false,
     val customLutFileName: String? = null,
     val showFalseColor: Boolean = false,

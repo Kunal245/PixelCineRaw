@@ -59,6 +59,7 @@ class CameraSettingsRepository(context: Context) {
         private const val KEY_SHOW_FALSE_COLOR = "show_false_color"
         private const val KEY_SHOW_LUT_PREVIEW = "show_lut_preview"
         private const val KEY_LUT_PRESET = "lut_preset"
+        private const val KEY_LUT_INTENSITY = "lut_intensity"
         private const val KEY_IS_LUT_BAKE = "is_lut_bake_enabled"
         private const val KEY_ANAMORPHIC = "anamorphic_de_squeeze"
         private const val KEY_GYROFLOW_LOGGING = "is_gyroflow_logging_enabled"
@@ -156,9 +157,12 @@ class CameraSettingsRepository(context: Context) {
             val showFalseColor = prefs.getBoolean(KEY_SHOW_FALSE_COLOR, defaultState.showFalseColor)
             val showLutPreview = prefs.getBoolean(KEY_SHOW_LUT_PREVIEW, defaultState.showLutPreview)
 
-            val lutPreset = prefs.getString(KEY_LUT_PRESET, null)?.let { name ->
-                try { LutPreset.valueOf(name) } catch (_: Exception) { null }
-            } ?: defaultState.lutPreset
+            val lutPreset = com.kunal.pixelcineraw.gl.CinemaLutPreset.fromLegacyName(
+                prefs.getString(KEY_LUT_PRESET, null)
+            ) ?: defaultState.lutPreset
+
+            val lutIntensity = prefs.getFloat(KEY_LUT_INTENSITY, defaultState.lutIntensity)
+                .coerceIn(0.25f, 1.0f)
 
             val isLutBake = prefs.getBoolean(KEY_IS_LUT_BAKE, defaultState.isLutBakeEnabled)
 
@@ -206,6 +210,7 @@ class CameraSettingsRepository(context: Context) {
                 showFalseColor = showFalseColor,
                 showLutPreview = showLutPreview,
                 lutPreset = lutPreset,
+                lutIntensity = lutIntensity,
                 isLutBakeEnabled = isLutBake,
                 anamorphicDeSqueeze = anamorphic,
                 isGyroflowLoggingEnabled = isGyroflow,
@@ -261,6 +266,7 @@ class CameraSettingsRepository(context: Context) {
             putBoolean(KEY_SHOW_FALSE_COLOR, state.showFalseColor)
             putBoolean(KEY_SHOW_LUT_PREVIEW, state.showLutPreview)
             putString(KEY_LUT_PRESET, state.lutPreset.name)
+            putFloat(KEY_LUT_INTENSITY, state.lutIntensity)
             putBoolean(KEY_IS_LUT_BAKE, state.isLutBakeEnabled)
             putString(KEY_ANAMORPHIC, state.anamorphicDeSqueeze.name)
             putBoolean(KEY_GYROFLOW_LOGGING, state.isGyroflowLoggingEnabled)

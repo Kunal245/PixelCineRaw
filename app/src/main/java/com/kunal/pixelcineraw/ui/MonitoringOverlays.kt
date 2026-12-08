@@ -130,8 +130,11 @@ fun MonitoringOverlays(
                     .border(0.5.dp, Color(0x66F5A623), RoundedCornerShape(8.dp))
                     .padding(horizontal = 7.dp, vertical = 3.dp)
             ) {
+                val intPct = (state.lutIntensity * 100f).toInt()
+                val intTag = if (intPct < 99) " ${intPct}%" else ""
+                val modeTag = if (state.isLutBakeEnabled) " (BURN-IN)" else " (PREVIEW)"
                 Text(
-                    text = "LUT · ${state.lutPreset.label}${if (state.isLutBakeEnabled) " (BAKED)" else ""}",
+                    text = "LUT · ${state.lutPreset.label}$intTag$modeTag",
                     color = Color(0xFFF5A623),
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,

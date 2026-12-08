@@ -4,6 +4,24 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.0.0] — 2026-12-08
+
+### Cinema-Grade `33×33×33` `GL_TEXTURE_3D` Engine & 7 Built-In Cinema LUTs
+- **Procedural `33×33×33` `GL_TEXTURE_3D` LUT Engine (`CinemaLutEngine.kt` & `HlgGlRenderer.kt`):**
+  - Added `CinemaLutPreset` enum (`OFF` + **7 built-in cinema-grade 3D LUTs** packed into 10-bit `GL_RGB10_A2` `33×33×33` `GL_TEXTURE_3D` with `GL_LINEAR` hardware trilinear filtering and `GL_CLAMP_TO_EDGE`):
+    1. `MODERN CINE` (`MODERN` — Default Flagship Look): Alexa 35 / Venice 2 inspired lush subtractive chromatic density, neutral-slate `0.000` blacks, crisp highlights, and luminous skin tones.
+    2. `ARRI K1S1` (`K1S1`): Alexa Classic Rec.709 filmic shoulder roll-off, creamy skin tones, and organic deep foliage greens.
+    3. `KODAK 2383` (`2383`): 35mm theatrical print film emulation with warm golden highlights, cyan-teal shadows, and silver-halide S-curve contrast.
+    4. `TEAL & ORANGE` (`TEAL`): Hollywood blockbuster split-tone separation with cyan-teal shadows and protected warm skin/amber highlights.
+    5. `BLEACH BYPASS` (`BLEACH`): Gritty silver-retention high contrast with desaturated midtones and deep charcoal blacks.
+    6. `TOKYO NOIR` (`NOIR`): Night-cinema midnight-blue shadows with controlled cyan/magenta neon highlight roll-off.
+    7. `PORTRA 400` (`PORTRA`): Warm indie portrait film with soft pastel highlights, warm honey midtones, and open shadow latitude.
+  - Upgraded `HlgGlRenderer.kt` shaders to `#version 300 es` (`GL_OES_EGL_image_external_essl3` + native `sampler3D`) applying the 3D LUT via **1 single hardware `texture(uLut3D, ...)` lookup** in perceptual `Rec.709` space while preserving `> 1.0` HDR specular headroom cleanly across `HDR10+`, `HLG10`, `PIXEL-LOG`, and `REC.709`.
+- **Cinema LUT Selector Sheet, Intensity & Burn-In Control (`BottomControlBar.kt`, `CinemaScreen.kt`, `ProToolsDrawer.kt`, `CameraSettingsRepository.kt`):**
+  - Wired the bottom `LUT` pill (`OFF` / `MODERN` / `K1S1` / `2383` / `TEAL` / `BLEACH` / `NOIR` / `PORTRA`) to the upgraded `QuickLutSelectorTray` featuring all 7 cinema presets, **`50% / 75% / 100%` LUT Intensity**, and **`BURN-IN / PREVIEW ONLY`** toggle persisted in `CameraSettingsRepository` (with `.cube` 3D LUT upload support in `ProToolsDrawer`).
+
+---
+
 ## [v2.9.1] — 2026-12-08
 
 ### Haze-Free Filmic HDR Contrast (`TonemapCurve`) & Silky Cinema Auto-Exposure Smoothing

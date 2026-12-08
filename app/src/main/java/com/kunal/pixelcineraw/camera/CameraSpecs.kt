@@ -118,12 +118,7 @@ enum class StabilizationMode(val label: String, val shortLabel: String, val desc
     OIS_EIS("STAB: OIS+EIS", "OIS+EIS", "Combined Tensor G4 electronic gyro preview stabilization with hardware OIS")
 }
 
-enum class LutPreset(val label: String, val shortLabel: String, val description: String) {
-    OFF("OFF", "OFF", "Passthrough / Native Sensor Profile"),
-    REC709_NATURAL("REC.709 PRO", "REC.709", "Standard Broadcast Natural Tone"),
-    KODAK_2383("KODAK 2383", "KODAK", "Classic 35mm Film Print Emulation"),
-    CINEMA_TEAL("TEAL & ORANGE", "TEAL", "Stylized Hollywood Blockbuster Grade")
-}
+typealias LutPreset = com.kunal.pixelcineraw.gl.CinemaLutPreset
 
 enum class AnamorphicDeSqueeze(val label: String, val factor: Float) {
     OFF("1.0x (OFF)", 1.0f),

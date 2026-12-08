@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -60,8 +61,7 @@ fun ProToolsDrawer(
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     val lut = com.kunal.pixelcineraw.gl.CubeLutParser.parse(stream)
                     if (lut != null) {
-                        // Successfully parsed custom .cube file
-                        cameraController.setLutPreset(LutPreset.REC709_NATURAL)
+                        cameraController.setCustomCubeLut(lut)
                     }
                 }
             } catch (_: Exception) {}
@@ -124,24 +124,59 @@ fun ProToolsDrawer(
             ToolSectionCard(title = "3D LUT ENGINE", icon = Icons.Default.Palette) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        LutPreset.values().forEach { preset ->
-                            val isSelected = state.lutPreset == preset
+                        LutPreset.entries.forEach { preset ->
+                            val isSelected = state.lutPreset == preset && (preset == LutPreset.OFF || state.showLutPreview)
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (isSelected) Color(0xFF00E5FF) else Color(0x22FFFFFF))
                                     .clickable { cameraController.setLutPreset(preset) }
-                                    .padding(vertical = 7.dp),
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = preset.shortLabel,
                                     color = if (isSelected) Color.Black else Color.White,
                                     fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+
+                    // LUT Intensity (50% / 75% / 100%)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "INTENSITY",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        listOf(0.50f to "50%", 0.75f to "75%", 1.00f to "100%").forEach { (lvl, lbl) ->
+                            val isSel = kotlin.math.abs(state.lutIntensity - lvl) < 0.05f
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isSel) Color(0xFF00E5FF) else Color(0x22FFFFFF))
+                                    .clickable { cameraController.setLutIntensity(lvl) }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = lbl,
+                                    color = if (isSel) Color.Black else Color.White,
+                                    fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace
                                 )
@@ -157,13 +192,13 @@ fun ProToolsDrawer(
                     ) {
                         Column {
                             Text(
-                                text = "Bake LUT into MP4",
+                                text = "Burn-In LUT into MP4",
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                text = if (state.isLutBakeEnabled) "Graded video saved to storage" else "Preview only (clean log saved)",
+                                text = if (state.isLutBakeEnabled) "Graded video saved to storage" else "Preview only (clean Log/HDR saved)",
                                 color = Color(0x88FFFFFF),
                                 fontSize = 9.sp,
                                 fontFamily = FontFamily.Monospace
