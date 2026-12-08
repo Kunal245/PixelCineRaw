@@ -1747,6 +1747,24 @@ void main() {
         uExposureSmoothGainLoc = GLES20.glGetUniformLocation(programId, "uExposureSmoothGain")
         uHardwareFlatTonemapLoc = GLES20.glGetUniformLocation(programId, "uHardwareFlatTonemap")
 
+        // Pre-bind dedicated sampler units (sTexture -> GL_TEXTURE0, uLut3D -> GL_TEXTURE2)
+        // so samplerExternalOES and sampler3D never collide on texture unit 0.
+        GLES20.glUseProgram(programId)
+        if (sTextureLoc != -1) {
+            GLES20.glUniform1i(sTextureLoc, 0)
+        }
+        if (uLut3DLoc != -1) {
+            GLES20.glUniform1i(uLut3DLoc, 2)
+        }
+        if (uLutPresetLoc != -1) {
+            val activeLut = if (isLutPreviewVisible && currentLutPreset > 0) currentLutPreset else 0
+            GLES20.glUniform1i(uLutPresetLoc, activeLut)
+        }
+        if (uLutIntensityLoc != -1) {
+            GLES20.glUniform1f(uLutIntensityLoc, lutIntensity)
+        }
+        GLES20.glUseProgram(0)
+
         // Compile ultra-fast pass-through blit shader for single-pass FBO distribution
         val blitVert = loadShader(GLES20.GL_VERTEX_SHADER, BLIT_VERTEX_SHADER_CODE)
         val blitFrag = loadShader(GLES20.GL_FRAGMENT_SHADER, BLIT_FRAGMENT_SHADER_CODE)
@@ -1816,10 +1834,12 @@ void main() {
     }
 
     private fun initLut3DTexture() {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         val textures = IntArray(1)
         GLES30.glGenTextures(1, textures, 0)
         lut3DTextureId = textures[0]
         if (lut3DTextureId == 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             Log.w(TAG, "Failed to allocate GL_TEXTURE_3D handle")
             return
         }
@@ -1831,11 +1851,7 @@ void main() {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
-        val initialPreset = if (currentLutPresetEnum != CinemaLutPreset.OFF) {
-            currentLutPresetEnum
-        } else {
-            CinemaLutPreset.MODERN_CINE
-        }
+        val initialPreset = currentLutPresetEnum
         val packed = CinemaLutEngine.getOrBuildPackedLut(initialPreset)
         lutUploadBuffer.clear()
         lutUploadBuffer.put(packed)
@@ -1854,10 +1870,34 @@ void main() {
             GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
             lutUploadBuffer
         )
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+
+        // Keep lut3DTextureId permanently bound on dedicated GL_TEXTURE2 and sync uLut3D = 2
+        syncLutBindingsOnActiveContext()
         val err = GLES20.glGetError()
         uploadedLutPreset = initialPreset
-        Log.i(TAG, "Initialized 33x33x33 GL_TEXTURE_3D (texId=$lut3DTextureId, preset=${initialPreset.label}, glError=0x${Integer.toHexString(err)})")
+        Log.i(TAG, "Initialized 33x33x33 GL_TEXTURE_3D on GL_TEXTURE2 (texId=$lut3DTextureId, preset=${initialPreset.label}, glError=0x${Integer.toHexString(err)})")
+    }
+
+    private fun syncLutBindingsOnActiveContext() {
+        if (lut3DTextureId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
+        }
+        if (programId != 0) {
+            GLES20.glUseProgram(programId)
+            if (uLut3DLoc != -1) {
+                GLES20.glUniform1i(uLut3DLoc, 2)
+            }
+            if (uLutPresetLoc != -1) {
+                val activeLut = if (isLutPreviewVisible && currentLutPreset > 0) currentLutPreset else 0
+                GLES20.glUniform1i(uLutPresetLoc, activeLut)
+            }
+            if (uLutIntensityLoc != -1) {
+                GLES20.glUniform1f(uLutIntensityLoc, lutIntensity)
+            }
+            GLES20.glUseProgram(0)
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
 
     private fun ensureLut3DUploaded() {
@@ -1870,6 +1910,7 @@ void main() {
             lutUploadBuffer.put(customPacked)
             lutUploadBuffer.position(0)
             val n = CinemaLutEngine.LUT_SIZE
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
             GLES30.glTexSubImage3D(
                 GLES30.GL_TEXTURE_3D,
@@ -1880,10 +1921,10 @@ void main() {
                 GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
                 lutUploadBuffer
             )
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             val err = GLES20.glGetError()
             uploadedCustomCubeVersion = customCubeVersion
-            Log.i(TAG, "Uploaded custom 33x33x33 GL_TEXTURE_3D LUT (v$customCubeVersion, glError=0x${Integer.toHexString(err)})")
+            Log.i(TAG, "Uploaded custom 33x33x33 GL_TEXTURE_3D LUT on GL_TEXTURE2 (v$customCubeVersion, glError=0x${Integer.toHexString(err)})")
             return
         }
 
@@ -1894,6 +1935,7 @@ void main() {
         lutUploadBuffer.position(0)
 
         val n = CinemaLutEngine.LUT_SIZE
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
         GLES30.glTexSubImage3D(
             GLES30.GL_TEXTURE_3D,
@@ -1904,10 +1946,10 @@ void main() {
             GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
             lutUploadBuffer
         )
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         val err = GLES20.glGetError()
         uploadedLutPreset = targetPreset
-        Log.i(TAG, "Uploaded 33x33x33 GL_TEXTURE_3D LUT: ${targetPreset.label} (glError=0x${Integer.toHexString(err)})")
+        Log.i(TAG, "Uploaded 33x33x33 GL_TEXTURE_3D LUT on GL_TEXTURE2: ${targetPreset.label} (glError=0x${Integer.toHexString(err)})")
     }
 
     /**
@@ -1950,6 +1992,7 @@ void main() {
                     if (eglSurf != EGL14.EGL_NO_SURFACE) {
                         previewEglSurface = eglSurf
                         EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)
+                        syncLutBindingsOnActiveContext()
                         Log.i(TAG, "Preview EGL surface set successfully (${vW}x$vH, stream=${sW}x$sH, HDR=$isCurrentPreviewHdr)")
                     }
                 }
@@ -2457,14 +2500,16 @@ void main() {
             GLES20.glUniform1i(sTextureLoc, 0)
         }
 
-        if (lutPreset > 0 && lut3DTextureId != 0) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        // Unconditionally bind GL_TEXTURE_3D on dedicated unit GL_TEXTURE2 (even when LUT == OFF)
+        // so Mali-G715 GLES 3.0 never sees sampler3D uLut3D colliding with samplerExternalOES on unit 0.
+        if (lut3DTextureId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTextureId)
             if (uLut3DLoc != -1) {
-                GLES20.glUniform1i(uLut3DLoc, 1)
+                GLES20.glUniform1i(uLut3DLoc, 2)
             }
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
 
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
@@ -2476,10 +2521,6 @@ void main() {
 
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTextureCoordLoc)
-        if (lutPreset > 0 && lut3DTextureId != 0) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
-        }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
 

@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.0.1] — 2026-12-08
+
+### Cold-Launch `LUT: OFF` Black Viewfinder Fix (`HlgGlRenderer.kt`)
+- **Dedicated `GL_TEXTURE2` `GL_TEXTURE_3D` Initialization & Unconditional Binding (`HlgGlRenderer.kt`):**
+  - Initialized the `33×33×33` `GL_RGB10_A2` `GL_TEXTURE_3D` object (`CinemaLutPreset.OFF` identity LUT when `OFF`, or persisted active LUT) on dedicated texture unit **`GL_TEXTURE2`** (`GL_LINEAR` + `GL_CLAMP_TO_EDGE`) during GL shader/texture setup and preview surface creation (`syncLutBindingsOnActiveContext`), and bound `glUniform1i(uLut3DLoc, 2)` unconditionally on every `drawQuad()` draw call—even when `LUT` starts in `OFF`.
+  - Prevents Mali-G715 OpenGL ES 3.0 `sampler3D uLut3D` from defaulting to unit `0` and colliding with `samplerExternalOES sTexture` on `GL_TEXTURE0`, guaranteeing an immediate live camera preview on frame #1 at cold launch with `LUT: OFF`.
+
+---
+
 ## [v3.0.0] — 2026-12-08
 
 ### Cinema-Grade `33×33×33` `GL_TEXTURE_3D` Engine & 7 Built-In Cinema LUTs
