@@ -427,18 +427,22 @@ vec3 encodeHardwareLogTonemap(vec3 linRgb) {
 }
 
 // Filmic HDR S-Curve mapping ~4.0x wide-latitude linear Rec.2020 light cleanly into 1000-nit HDR:
-// 1. True 0.000 black toe anchor (smoothstep 0.0..0.06) removing hardware shadow-lift haze
-// 2. Punchier +18% midtone contrast (0.08..0.65) & +8% filmic saturation
-// 3. Preserves the 4.0 -> ~1.06 logarithmic highlight shoulder intact before PQ/HLG soft-knee
+// 1. Strengthened true 0.000 black toe anchor (smoothstep 0.0..0.08 + deeper floor subtraction) removing haze
+// 2. Richer lower-midtone filmic power/S-curve (pow(x, 1.18) in 0.01..0.42 linear) & +8% filmic saturation
+// 3. Preserves the 4.0 -> ~1.09 logarithmic highlight shoulder intact before PQ/HLG soft-knee
 vec3 applyTonemapFilmicHdrSCurve(vec3 rec2020) {
     float y = dot(rec2020, LUMA_2020);
     if (y <= 1e-6) {
         return vec3(0.0);
     }
-    float toeMask = smoothstep(0.0, 0.06, y);
-    float floorSub = 0.006 * smoothstep(0.003, 0.025, y);
-    float yClean = max(0.0, y - floorSub) * mix(0.28, 1.0, toeMask);
-    float yS = (yClean * (0.21 + 0.62 * yClean)) / (0.86 + 0.32 * yClean + 0.50 * yClean * yClean);
+    float floorSub = 0.010 * smoothstep(0.003, 0.032, y);
+    float ySub = max(0.0, y - floorSub);
+    float toeMask = smoothstep(0.0, 0.08, ySub);
+    float yToe = ySub * mix(0.18, 1.0, toeMask);
+    float lowMidMask = smoothstep(0.01, 0.08, yToe) * (1.0 - smoothstep(0.42, 0.95, yToe));
+    float yPow = pow(max(yToe, 1e-6), 1.18);
+    float yClean = mix(yToe, yPow, lowMidMask);
+    float yS = (yClean * (0.20 + 0.64 * yClean)) / (0.86 + 0.32 * yClean + 0.50 * yClean * yClean);
     vec3 scaled = max(vec3(0.0), rec2020 * (yS / y));
     float satMask = smoothstep(0.015, 0.06, yS) * (1.0 - smoothstep(0.55, 1.25, yS));
     return max(vec3(0.0), mix(vec3(yS), scaled, 1.0 + 0.08 * satMask));
@@ -448,10 +452,14 @@ float applyTonemapFilmicHdrSCurveScalar(float y) {
     if (y <= 1e-6) {
         return 0.0;
     }
-    float toeMask = smoothstep(0.0, 0.06, y);
-    float floorSub = 0.006 * smoothstep(0.003, 0.025, y);
-    float yClean = max(0.0, y - floorSub) * mix(0.28, 1.0, toeMask);
-    return (yClean * (0.21 + 0.62 * yClean)) / (0.86 + 0.32 * yClean + 0.50 * yClean * yClean);
+    float floorSub = 0.010 * smoothstep(0.003, 0.032, y);
+    float ySub = max(0.0, y - floorSub);
+    float toeMask = smoothstep(0.0, 0.08, ySub);
+    float yToe = ySub * mix(0.18, 1.0, toeMask);
+    float lowMidMask = smoothstep(0.01, 0.08, yToe) * (1.0 - smoothstep(0.42, 0.95, yToe));
+    float yPow = pow(max(yToe, 1e-6), 1.18);
+    float yClean = mix(yToe, yPow, lowMidMask);
+    return (yClean * (0.20 + 0.64 * yClean)) / (0.86 + 0.32 * yClean + 0.50 * yClean * yClean);
 }
 
 vec3 decodeInputToLinearBt2020(vec3 color, int inputMode, int targetIsPq, int iso, int maxIso, float expTrim, int hwFlatTonemap) {

@@ -4,6 +4,16 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.0.2] — 2026-12-08
+
+### Calibrated `-0.7 EV` Highlight-Safe Metering Bias & Deep Haze-Free Filmic Contrast
+- **Calibrated `EV +0.0` Hardware Exposure Bias (`Camera2Controller.kt`):**
+  - Added a **`-0.7f` EV hardware bias** (`baseCinemaEvBias = -0.7f`) on top of the user's HUD `evCompensation` slider whenever `IspMode.CINEMA`, `HDR10+`, or `HLG10` is active (clamped cleanly to `CONTROL_AE_COMPENSATION_RANGE`), keeping the HUD indicator centered at **`+0.0`** so bright walls, skies, and windows expose cleanly without highlight blowout.
+- **Deep Haze-Free Filmic Contrast Curve (`HlgGlRenderer.kt` — `0` Extra Texture Fetches):**
+  - Strengthened `applyTonemapFilmicHdrSCurve` and `applyTonemapFilmicHdrSCurveScalar` (`uHardwareFlatTonemap == 1`) with a deeper `0.000` true black toe (`0.0..0.08` smoothstep + `0.010` floor subtraction) and a richer lower-midtone filmic power curve (`pow(x, 1.18)` across `0.01..0.42` linear) before the `4.0 -> 1.0` logarithmic highlight shoulder, eliminating milky haze in dark walls and stairs while keeping bright highlights unclipped.
+
+---
+
 ## [v3.0.1] — 2026-12-08
 
 ### Cold-Launch `LUT: OFF` Black Viewfinder Fix (`HlgGlRenderer.kt`)

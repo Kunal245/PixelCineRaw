@@ -1089,20 +1089,28 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.CONTROL_AE_LOCK, state.isAeAfLocked)
 
-            // Highlight headroom bias: In 8-bit STANDARD capture without hardware flat TonemapCurve,
-            // bias AE by -1.0 EV before GL +1.0 EV recovery.
-            // When hardware 32-pt log TonemapCurve or native 10-bit DynamicRangeProfile is active, run at EV 0.0.
+            // Highlight headroom & calibrated cinema metering bias:
+            // - Pixel 9a Camera2 EV 0 meters ~0.7 stops hotter than iPhone HDR, so apply a -0.7 EV
+            //   hardware bias when IspMode.CINEMA, HDR10+, or HLG10 is active while keeping HUD at +0.0.
+            // - In 8-bit STANDARD capture without hardware flat TonemapCurve, also apply the -1.0 EV
+            //   SDR headroom bias paired with GL +1.0 EV recovery.
             val useSdrHeadroomBias = activeSessionDynamicRangeProfile == DynamicRangeProfiles.STANDARD &&
                     !useFlatHardwareTonemap &&
                     (state.colorProfile == ColorProfile.HLG_10BIT ||
                      state.colorProfile == ColorProfile.HDR10_PLUS ||
                      state.colorProfile == ColorProfile.FLAT_LOG)
 
+            val applyCinemaEvBias = state.ispMode == IspMode.CINEMA ||
+                    state.colorProfile == ColorProfile.HDR10_PLUS ||
+                    state.colorProfile == ColorProfile.HLG_10BIT
+            val baseCinemaEvBias = if (applyCinemaEvBias) -0.7f else 0.0f
+            val headroomBias = if (useSdrHeadroomBias) -1.0f else 0.0f
+
             val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) ?: android.util.Rational(1, 3)
             val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-6, 6)
             val stepVal = step.toFloat().coerceAtLeast(0.01f)
 
-            val targetEv = if (useSdrHeadroomBias) state.evCompensation - 1.0f else state.evCompensation
+            val targetEv = state.evCompensation + baseCinemaEvBias + headroomBias
             val evIndex = (targetEv / stepVal).roundToInt().coerceIn(range.lower, range.upper)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
 
