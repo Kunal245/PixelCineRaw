@@ -4,6 +4,16 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.1.1] — 2026-12-13
+
+### Luminance-Preserving `PQ/HLG -> Rec.2020 -> Rec.709` Tone Mapping (`HdrToSdrExporter.kt`)
+- **Fixed Saturated Red Washout & Highlight Blowout in `IG SDR` Exports:**
+  - Decoded `ST.2084 PQ` and `HLG` directly to Linear `Rec.2020` normalized so `100 nits` diffuse white = `1.0` (`1000 nits = 10.0`).
+  - Applied the exact `Rec.2020 -> Rec.709` linear matrix with clean non-negative soft-clamp (`max(rgb709, 0.0)`), removing the previous gray-axis desaturation that washed vibrant reds into pastel pink.
+  - Replaced per-channel / lifted curve mapping with luminance-preserving Reinhard-Extended roll-off (`y = 0.65 * Y_709 + 0.35 * max(R,G,B)`, `ySdr = y * (1.0 + y / 100.0) / (1.0 + y)`, proportional `R:G:B` scaling + soft primary knee above `0.85`) and standard `BT.709` OETF encoding (`4.5 * v` below `0.018`, `1.099 * pow(v, 0.45) - 0.099` above).
+
+---
+
 ## [v3.1.0] — 2026-12-13
 
 ### Anytime 1-Tap `IG SDR` (Instagram-Safe Cinema Rec.709 SDR Exporter) & In-App Playback Gallery

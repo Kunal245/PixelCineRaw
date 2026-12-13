@@ -43,9 +43,9 @@ import kotlin.coroutines.resume
  * Hardware-accelerated HDR10+ / HLG10 -> Instagram-Safe Cinema Rec.709 SDR Exporter.
  *
  * Uses MediaExtractor + MediaCodec 10-bit hardware HEVC decoder -> SurfaceTexture ->
- * OpenGL ES 3.0 filmic HDR-to-SDR tone-mapping shader (PQ / HLG -> Linear Rec.2020 ->
- * 100..1000 nit highlight shoulder into 0.78..1.00 Rec.709 SDR with 0.000 black toe,
- * skin-tone protection, Rec.709 gamut compression, and 8-bit IGN dither) ->
+ * OpenGL ES 3.0 luminance-preserving HDR-to-SDR tone-mapping shader (PQ / HLG -> Linear
+ * Rec.2020 [100 nits = 1.0] -> exact Rec.2020-to-Rec.709 matrix -> BT.2390 / Reinhard-Extended
+ * luminance roll-off -> Rec.709 OETF + 8-bit IGN dither) ->
  * MediaCodec H.264/HEVC 8-bit BT.709 encoder (35 Mbps VBR) + MediaMuxer with
  * lossless original audio track passthrough.
  *
@@ -124,7 +124,7 @@ float hlgInvOetfScalar(float ePrime) {
     }
 }
 
-// Decodes HLG10 to 1,000-nit linear Rec.2020 (1.0 = 1,000 nits, 0.10 = 100 nits)
+// Decodes HLG10 to Linear Rec.2020 normalized to 100 nits = 1.0 (1,000 nits = 10.0)
 vec3 decodeHlgToLinear2020(vec3 hlgRgb) {
     vec3 scene = vec3(
         hlgInvOetfScalar(hlgRgb.r),
@@ -132,18 +132,18 @@ vec3 decodeHlgToLinear2020(vec3 hlgRgb) {
         hlgInvOetfScalar(hlgRgb.b)
     );
     float ys = max(dot(scene, LUMA_2020), 1e-6);
-    scene *= pow(ys, 0.2); // 1000-nit system OOTF gamma 1.2
-    return max(vec3(0.0), scene);
+    scene *= pow(ys, 0.2); // 1000-nit system OOTF gamma 1.2 -> 1.0 = 1000 nits
+    return max(vec3(0.0), scene * 10.0); // Scale so 100 nits diffuse white = 1.0, 1000 nits = 10.0
 }
 
-// Decodes ST.2084 PQ to linear Rec.2020 scaled so 1.0 = 1,000 nits (0.10 = 100 nits)
+// Decodes ST.2084 PQ to Linear Rec.2020 normalized to 100 nits = 1.0 (1,000 nits = 10.0)
 vec3 decodePqToLinear2020(vec3 pqRgb) {
     vec3 v = clamp(pqRgb, 0.0, 1.0);
     vec3 vm = pow(max(v, vec3(1e-10)), vec3(1.0 / PQ_M2));
     vec3 num = max(vm - vec3(PQ_C1), vec3(0.0));
     vec3 den = max(vec3(PQ_C2) - vec3(PQ_C3) * vm, vec3(1e-6));
-    vec3 l = pow(num / den, vec3(1.0 / PQ_M1));
-    return mix(vec3(0.0), l * 10.0, step(vec3(1e-6), v));
+    vec3 l = pow(num / den, vec3(1.0 / PQ_M1)); // 1.0 = 10,000 nits
+    return mix(vec3(0.0), l * 100.0, step(vec3(1e-6), v)); // nits / 100.0: 100 nits = 1.0, 1000 nits = 10.0
 }
 
 // Interleaved Gradient Noise (IGN) for band-free 8-bit skies
@@ -160,73 +160,12 @@ vec3 applyTriangularDither8Bit(vec3 color, vec2 fragCoord) {
     return clamp(color + vec3(tri * (0.5 / 255.0) * blackFade), 0.0, 1.0);
 }
 
-// Skin-tone detection in linear Rec.2020 (matches PixelCineRaw live ISP)
-float computeSkinWeight2020(vec3 rec2020, float y) {
-    float dx = rec2020.r - rec2020.g;
-    float dy = rec2020.b - rec2020.g;
-    if (abs(dx) + abs(dy) <= 1e-4 || rec2020.r <= rec2020.g) {
-        return 0.0;
-    }
-    float maxC = max(rec2020.r, max(rec2020.g, rec2020.b));
-    float minC = min(rec2020.r, min(rec2020.g, rec2020.b));
-    float relSat = (maxC - minC) / max(y, 1e-4);
-    float hue = atan(dy, dx);
-    float hueDist = abs(hue - (-0.62));
-    float hueMask = 1.0 - smoothstep(0.18, 0.58, hueDist);
-    float lumaMask = smoothstep(0.010, 0.045, y) * (1.0 - smoothstep(0.35, 0.65, y));
-    float satMask = smoothstep(0.06, 0.22, relSat) * (1.0 - smoothstep(1.20, 1.80, relSat));
-    return hueMask * lumaMask * satMask;
-}
-
-// Smoothly maps 0..1000 nits linear Rec.2020 (1.0 = 1000 nits, 0.10 = 100 nits) into
-// Rec.709 SDR linear luminance so:
-//   - 0.000 black stays firmly anchored with rich filmic contrast (zero haze)
-//   - 100 nits (0.10) lands at ~0.565 linear (~0.78 Rec.709 SDR)
-//   - 100..1000 nits (0.10..1.00) compresses C1-continuously into ~0.78..1.00 Rec.709 SDR
-float filmicHdrToSdrLuma(float yHdr) {
-    if (yHdr <= 1e-6) {
-        return 0.0;
-    }
-    if (yHdr <= 0.06) {
-        float toe = mix(0.60, 1.0, smoothstep(0.0, 0.012, yHdr));
-        return yHdr * 6.4 * toe;
-    }
-    float over = yHdr - 0.06;
-    float headroom = 0.616;
-    float k = 10.39; // Exact C1 derivative match with 6.4 slope at yHdr = 0.06
-    float compressed = 0.384 + headroom * ((k * over) / (1.0 + k * over));
-    // Softly lift top extreme (0.943 -> 1.00 at 1000 nits) without hard clipping
-    float tailBoost = smoothstep(0.25, 1.00, yHdr) * 0.048;
-    return clamp(compressed + tailBoost, 0.0, 1.0);
-}
-
-// Soft Rec.2020 -> Rec.709 gamut compression preserving hue and preventing channel negative clipping
-vec3 gamutMapRec2020ToRec709(vec3 rec2020, float y2020, float ySdr, float skinWeight) {
-    vec3 scaled2020 = rec2020 * (ySdr / max(y2020, 1e-6));
-
-    // Gentle photographic highlight desaturation above 100 nits so bright skies/windows stay natural
-    float hiDesat = smoothstep(0.10, 0.85, y2020) * 0.24 * (1.0 - 0.55 * skinWeight);
-    scaled2020 = mix(scaled2020, vec3(ySdr), hiDesat);
-
-    vec3 lin709 = REC2020_TO_REC709 * scaled2020;
-
-    // Pull out-of-gamut Rec.2020 primaries smoothly into Rec.709 cube along luminance axis
-    float minC = min(lin709.r, min(lin709.g, lin709.b));
-    if (minC < 0.0) {
-        float l709 = max(dot(lin709, LUMA_709), 1e-6);
-        float t = l709 / max(l709 - minC, 1e-6);
-        lin709 = mix(vec3(l709), lin709, clamp(t, 0.0, 1.0));
-    }
-
-    float maxC = max(lin709.r, max(lin709.g, lin709.b));
-    if (maxC > 1.0) {
-        float l709 = clamp(dot(lin709, LUMA_709), 0.0, 1.0);
-        float denom = max(maxC - l709, 1e-6);
-        float t = (1.0 - l709) / denom;
-        lin709 = mix(vec3(l709), lin709, clamp(t, 0.0, 1.0));
-    }
-
-    return clamp(lin709, 0.0, 1.0);
+// Standard ITU-R BT.709 Opto-Electronic Transfer Function (linear Rec.709 -> Rec.709 gamma)
+vec3 encodeRec709Oetf(vec3 lin) {
+    vec3 v = clamp(lin, 0.0, 1.0);
+    vec3 low = 4.5 * v;
+    vec3 high = 1.099 * pow(max(v, vec3(0.018)), vec3(0.45)) - 0.099;
+    return mix(low, high, step(vec3(0.018), v));
 }
 
 void main() {
@@ -234,25 +173,36 @@ void main() {
     vec3 outSdr;
 
     if (uInputMode > 0) {
+        // Step 1: Decode PQ (ST.2084) / HLG to Linear Rec.2020 (100 nits = 1.0, 1000 nits = 10.0)
         vec3 rec2020 = (uInputMode == 2)
             ? decodePqToLinear2020(src)
             : decodeHlgToLinear2020(src);
 
-        float yHdr = dot(rec2020, LUMA_2020);
-        if (yHdr <= 1e-6) {
+        // Step 2: Convert Wide-Gamut Rec.2020 to Rec.709 Linear Space & soft-clamp out-of-gamut negatives
+        vec3 rgb709 = max(REC2020_TO_REC709 * rec2020, vec3(0.0));
+
+        // Step 3: Luminance-Preserving Cinema Highlight Roll-Off (Reinhard-Extended on Y, never per-channel)
+        float yLuma = dot(rgb709, LUMA_709);
+        float yPeak = max(rgb709.r, max(rgb709.g, rgb709.b));
+        float y = 0.65 * yLuma + 0.35 * yPeak;
+
+        if (y <= 1e-5) {
             outSdr = vec3(0.0);
         } else {
-            float skinWeight = computeSkinWeight2020(rec2020, yHdr);
-            float ySdr = filmicHdrToSdrLuma(yHdr);
-            vec3 lin709 = gamutMapRec2020ToRec709(rec2020, yHdr, ySdr, skinWeight);
+            // Maps [0.0 .. 10.0] (0..1000 nits) smoothly into [0.0 .. 1.0] (L_white = 10.0 -> L_white^2 = 100.0)
+            float ySdr = y * (1.0 + y / 100.0) / (1.0 + y);
+            vec3 rgbSdr = rgb709 * (ySdr / max(y, 1e-5));
 
-            // Subtle filmic midtone density & skin protection
-            float luma709 = dot(lin709, LUMA_709);
-            float midRich = smoothstep(0.04, 0.16, luma709) * (1.0 - smoothstep(0.45, 0.78, luma709));
-            lin709 = max(vec3(0.0), mix(vec3(luma709), lin709, 1.0 + 0.06 * midRich * (1.0 - 0.7 * skinWeight)));
-            lin709 = clamp(lin709, 0.0, 1.0);
+            // Proportional primary soft-knee above 0.85 so saturated sunlit reds/greens never clip per-channel
+            float maxC = max(rgbSdr.r, max(rgbSdr.g, rgbSdr.b));
+            if (maxC > 0.85) {
+                float over = maxC - 0.85;
+                float targetMax = 0.85 + 0.15 * (over / (0.15 + over));
+                rgbSdr *= (targetMax / maxC);
+            }
 
-            outSdr = pow(lin709, vec3(1.0 / 2.2));
+            // Step 4: Encode using standard Rec.709 OETF
+            outSdr = encodeRec709Oetf(rgbSdr);
         }
     } else {
         // Already Rec.709 SDR: apply gentle highlight shoulder safety roll-off above 0.80
@@ -263,7 +213,7 @@ void main() {
             float rolled = 0.65 + (0.35 * over) / (0.35 + over * 0.45);
             lin709 = clamp(lin709 * (rolled / max(y, 1e-5)), 0.0, 1.0);
         }
-        outSdr = pow(clamp(lin709, 0.0, 1.0), vec3(1.0 / 2.2));
+        outSdr = encodeRec709Oetf(lin709);
     }
 
     outSdr = applyTriangularDither8Bit(outSdr, gl_FragCoord.xy);
