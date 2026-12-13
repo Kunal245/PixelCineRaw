@@ -42,13 +42,14 @@ import kotlin.coroutines.resume
 /**
  * Hardware-accelerated HDR10+ / HLG10 -> Instagram-Safe Cinema Rec.709 SDR Exporter.
  *
- * Uses MediaExtractor + MediaCodec 10-bit hardware HEVC decoder configured with
- * KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO (Android API 31+ hardware HDR-to-SDR
- * tone-mapper on Pixel/Tensor) -> SurfaceTexture -> OpenGL ES 3.0 pass-through SDR blit (with
- * fallback limited-range PQ 64/1023 black-pedestal normalization + Rec.2020-to-Rec.709 ACES
- * filmic tone-mapper if a device ignores KEY_COLOR_TRANSFER_REQUEST) -> MediaCodec H.264/HEVC
- * 8-bit BT.709 COLOR_RANGE_LIMITED encoder (35 Mbps VBR) + MediaMuxer with lossless original
- * audio track passthrough.
+ * Uses MediaExtractor + MediaCodec 10-bit hardware HEVC decoder (raw 10-bit PQ / HLG output,
+ * without hardware COLOR_TRANSFER_SDR_VIDEO local tone-mapping so zero white edge halos occur) ->
+ * SurfaceTexture -> OpenGL ES 3.0 pure per-pixel global BT.2446 / filmic HDR-to-SDR shader
+ * (DataSpace range-aware 10-bit limited-range 64/1023..940/1023 PQ normalization -> ST.2084/HLG
+ * to Linear Rec.2020 [100 nits = 1.0] -> exact Rec.2020-to-Rec.709 matrix -> global luminance
+ * Y / (1 + 0.22 * Y) with smooth > 0.75 highlight knee + proportional RGB scaling + +6% natural
+ * vibrancy -> Rec.709 OETF + 8-bit IGN dither) -> MediaCodec H.264/HEVC 8-bit BT.709
+ * COLOR_RANGE_LIMITED encoder (35 Mbps VBR) + MediaMuxer with lossless original audio passthrough.
  *
  * Never modifies the original HDR10+ / HLG10 master file.
  */
@@ -126,10 +127,10 @@ float hlgInvOetfScalar(float ePrime) {
     }
 }
 
-// Decodes HLG10 to Linear Rec.2020 normalized to BT.2408 reference diffuse white (203 nits = 1.0, 1000 nits = 4.926)
+// Decodes HLG10 to Linear Rec.2020 normalized to 100 nits = 1.0 (1,000 nits = 10.0)
 vec3 decodeHlgToLinear2020(vec3 hlgRgb) {
     vec3 src = (uIsLimitedRange == 1)
-        ? clamp((hlgRgb - 0.06256) / (0.9188 - 0.06256), 0.0, 1.0)
+        ? clamp((hlgRgb - 0.06256) / (0.91887 - 0.06256), 0.0, 1.0)
         : clamp(hlgRgb, 0.0, 1.0);
     vec3 scene = vec3(
         hlgInvOetfScalar(src.r),
@@ -138,19 +139,19 @@ vec3 decodeHlgToLinear2020(vec3 hlgRgb) {
     );
     float ys = max(dot(scene, LUMA_2020), 1e-6);
     scene *= pow(ys, 0.2); // 1000-nit system OOTF gamma 1.2 -> 1.0 = 1000 nits
-    return max(vec3(0.0), scene * (1000.0 / 203.0)); // BT.2408: 203 nits = 1.0, 1000 nits = 4.9261
+    return max(vec3(0.0), scene * 10.0); // 100 nits = 1.0, 1000 nits = 10.0
 }
 
-// Decodes ST.2084 PQ (normalizing limited-range 64/1023 pedestal when uIsLimitedRange == 1) to Linear Rec.2020 (203 nits = 1.0)
+// Decodes ST.2084 PQ (normalizing 10-bit limited-range 64/1023..940/1023 pedestal when limited) to Linear Rec.2020 (100 nits = 1.0)
 vec3 decodePqToLinear2020(vec3 pqRgb) {
     vec3 v = (uIsLimitedRange == 1)
-        ? clamp((pqRgb - 0.06256) / (0.9188 - 0.06256), 0.0, 1.0)
+        ? clamp((pqRgb - 0.06256) / (0.91887 - 0.06256), 0.0, 1.0)
         : clamp(pqRgb, 0.0, 1.0);
     vec3 vm = pow(max(v, vec3(1e-10)), vec3(1.0 / PQ_M2));
     vec3 num = max(vm - vec3(PQ_C1), vec3(0.0));
     vec3 den = max(vec3(PQ_C2) - vec3(PQ_C3) * vm, vec3(1e-6));
     vec3 l = pow(num / den, vec3(1.0 / PQ_M1)); // 1.0 = 10,000 nits
-    return mix(vec3(0.0), l * (10000.0 / 203.0), step(vec3(1e-6), v)); // BT.2408: 203 nits = 1.0, 1000 nits = 4.9261
+    return mix(vec3(0.0), l * 100.0, step(vec3(1e-6), v)); // nits / 100.0: 100 nits = 1.0, 1000 nits = 10.0
 }
 
 // Interleaved Gradient Noise (IGN) for band-free 8-bit skies
@@ -188,32 +189,36 @@ void main() {
         // Step 2: Convert Wide-Gamut Rec.2020 to Rec.709 Linear Space & soft-clamp out-of-gamut negatives
         vec3 rgb709 = max(REC2020_TO_REC709 * rec2020, vec3(0.0));
 
-        // Step 3: Luminance-Preserving Shadow Toe + BT.2408 Filmic SDR S-Curve (never per-channel)
-        float yLuma = dot(rgb709, LUMA_709);
-        float yPeak = max(rgb709.r, max(rgb709.g, rgb709.b));
-        float y = 0.70 * yLuma + 0.30 * yPeak;
+        // Step 3: Pure Per-Pixel Global BT.2446 / Filmic Luminance Tone-Map (zero spatial filtering / zero halos)
+        // Scale 100-nit = 1.0 into BT.2408 SDR perceptual exposure (0.50 = 200-nit diffuse white alignment)
+        vec3 rgbScaled = rgb709 * 0.50;
+        float y = dot(rgbScaled, LUMA_709);
 
         if (y <= 1e-5) {
             outSdr = vec3(0.0);
         } else {
-            // Crisp shadow toe (0.0..0.04 in BT.2408 units) anchors black clothing/shadows to 0.000 ink black
-            float shadowToe = mix(0.25, 1.0, smoothstep(0.0, 0.04, y));
+            // Crisp black-floor toe anchors dark clothing & shadows to 0.000 ink black
+            float shadowToe = mix(0.25, 1.0, smoothstep(0.0, 0.035, y));
             float yToe = y * shadowToe;
 
-            // Calibrated filmic SDR S-curve for BT.2408 (203 nits = 1.0, 1000 nits = 4.926):
-            //   - 1-4 nit blacks anchor cleanly to deep ink black
-            //   - 40-100 nit foliage/skin retains exact master brightness and contrast
-            //   - 200-1000 nit sky & highlights compress smoothly into 0.65..1.00 without clipping
-            float ySdr = (yToe * (1.35 * yToe + 0.02)) / (yToe * (1.15 * yToe + 0.92) + 0.05);
+            // Pure per-pixel global luminance roll-off: Y_sdr = Y / (1.0 + Y * 0.22)
+            float ySdr = yToe / (1.0 + yToe * 0.22);
+
+            // Smooth highlight shoulder knee above 0.75 compressing HDR peaks cleanly into [0.75 .. 1.00]
+            if (ySdr > 0.75) {
+                float over = ySdr - 0.75;
+                ySdr = 0.75 + 0.25 * (over / (0.55 + over));
+            }
             ySdr = clamp(ySdr, 0.0, 1.0);
 
-            vec3 rgbSdr = rgb709 * (ySdr / max(y, 1e-5));
+            // Proportional RGB scaling preserves exact chromaticity & edge transitions
+            vec3 rgbSdr = rgbScaled * (ySdr / max(y, 1e-5));
 
-            // Preserve natural master color with a micro +2% vibrancy touch
+            // Subtle +6% natural color vibrancy boost in linear Rec.709 space
             float outLuma = dot(rgbSdr, LUMA_709);
-            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.02));
+            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.06));
 
-            // Proportional primary soft-knee above 0.85 so vibrant reds/greens never clip per-channel
+            // Proportional primary soft-knee above 0.85 so saturated skies/flowers never clip per-channel
             float maxC = max(rgbSdr.r, max(rgbSdr.g, rgbSdr.b));
             if (maxC > 0.85) {
                 float over = maxC - 0.85;
@@ -225,8 +230,7 @@ void main() {
             outSdr = encodeRec709Oetf(rgbSdr);
         }
     } else {
-        // Hardware COLOR_TRANSFER_SDR_VIDEO active (or already Rec.709 SDR):
-        // Clean pass-through blit preserving native Tensor HDR->SDR contrast, blacks, and highlights.
+        // Already Rec.709 SDR: clean pass-through blit
         outSdr = clamp(src, 0.0, 1.0);
     }
 
@@ -500,11 +504,11 @@ void main() {
             }
             decoderSurface = Surface(surfaceTexture)
 
-            // Prevent decoder from applying internal rotation transform when MediaMuxer preserves orientationHint,
-            // and request Android's native hardware HDR-to-SDR tone-mapper (API 31+).
+            // Prevent decoder from applying internal rotation transform when MediaMuxer preserves orientationHint.
+            // Do NOT set KEY_COLOR_TRANSFER_REQUEST so raw 10-bit PQ/HLG feeds directly into OpenGL
+            // without hardware local tone-mapping (LTM) white halos.
             val decoderFormat = MediaFormat(videoFmt).apply {
                 setInteger(MediaFormat.KEY_ROTATION, 0)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
             decoder = MediaCodec.createDecoderByType(videoMime).apply {
                 configure(decoderFormat, decoderSurface, null, 0)
@@ -522,7 +526,7 @@ void main() {
                     outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE)
                 } else -1
             }.getOrDefault(-1)
-            Log.i(TAG, "Configured decoder with COLOR_TRANSFER_SDR_VIDEO request; initial outTransfer=$decoderOutputTransfer, outRange=$decoderOutputRange")
+            Log.i(TAG, "Configured raw 10-bit decoder (no LTM request); initial outTransfer=$decoderOutputTransfer, outRange=$decoderOutputRange")
             encoder.start()
 
             // Transcode state

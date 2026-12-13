@@ -4,6 +4,16 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.1.4] — 2026-12-13
+
+### Halo-Free Pure Per-Pixel `BT.2446` Global Tone-Mapping & Exact `PQ` Pedestal (`HdrToSdrExporter.kt`)
+- **Eliminated Hardware `LTM` White Edge Halos:**
+  - Removed `MediaFormat.KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO` from the `MediaCodec` decoder so raw 10-bit `PQ / HLG` streams decode directly into OpenGL ES 3.0 without hardware local tone-mapping (`LTM`) white halos along high-contrast tree-to-sky boundaries.
+- **Pure Per-Pixel Global Luminance Tone-Mapping & Ink-Black Pedestal:**
+  - Applied `DataSpace`-aware 10-bit limited-range `PQ` pedestal normalization (`[64/1023 .. 940/1023]` → `[0.0 .. 1.0]`) prior to `ST.2084` / `HLG` EOTF decoding to linear `Rec.2020`, converted via exact `Rec.2020 -> Rec.709` (`max(rgb709, 0.0)`), and applied pure per-pixel global luminance compression (`Y_sdr = Y / (1.0 + Y * 0.22)` with a smooth highlight knee above `0.75`, proportional RGB scaling, and `+6%` natural color vibrancy) followed by `Rec.709` OETF and `COLOR_RANGE_LIMITED` encoding.
+
+---
+
 ## [v3.1.3] — 2026-12-13
 
 ### Hardware `COLOR_TRANSFER_SDR_VIDEO` Tone-Mapping & PQ Limited-Range Black Pedestal Fix (`HdrToSdrExporter.kt`)
