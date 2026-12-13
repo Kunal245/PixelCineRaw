@@ -189,34 +189,34 @@ void main() {
         // Step 2: Convert Wide-Gamut Rec.2020 to Rec.709 Linear Space & soft-clamp out-of-gamut negatives
         vec3 rgb709 = max(REC2020_TO_REC709 * rec2020, vec3(0.0));
 
-        // Step 3: Pure Per-Pixel Global BT.2446 / Filmic Luminance Tone-Map (zero spatial filtering / zero halos)
-        // Scale 100-nit = 1.0 into BT.2408 SDR perceptual exposure (0.50 = 200-nit diffuse white alignment)
-        vec3 rgbScaled = rgb709 * 0.50;
-        float y = dot(rgbScaled, LUMA_709);
+        // Step 3: Pure Per-Pixel Global BT.2408 (203-Nit) / Filmic Luminance Tone-Map (zero halos)
+        // Scale 100-nit = 1.0 by 0.34 so 203-nit BT.2408 diffuse white maps cleanly to rich SDR mid-highlights
+        vec3 rgbScaled = rgb709 * 0.34;
+        float yScaled = dot(rgbScaled, LUMA_709);
 
-        if (y <= 1e-5) {
+        if (yScaled <= 1e-5) {
             outSdr = vec3(0.0);
         } else {
-            // Crisp black-floor toe anchors dark clothing & shadows to 0.000 ink black
-            float shadowToe = mix(0.25, 1.0, smoothstep(0.0, 0.035, y));
-            float yToe = y * shadowToe;
+            // Crisp black-floor toe + shadow/midtone contrast anchor keeps dark clothing ink-black
+            float shadowToe = mix(0.20, 1.0, smoothstep(0.0, 0.025, yScaled));
+            float yContrast = pow(max(yScaled, 0.0), 1.14) * shadowToe;
 
-            // Pure per-pixel global luminance roll-off: Y_sdr = Y / (1.0 + Y * 0.22)
-            float ySdr = yToe / (1.0 + yToe * 0.22);
+            // Smooth global shoulder compression anchoring 203-550 nit sky/walls in deep 0.56-0.68 display mid-highlights
+            float ySdr = yContrast / (1.0 + yContrast * 1.65);
 
-            // Smooth highlight shoulder knee above 0.75 compressing HDR peaks cleanly into [0.75 .. 1.00]
-            if (ySdr > 0.75) {
-                float over = ySdr - 0.75;
-                ySdr = 0.75 + 0.25 * (over / (0.55 + over));
+            // Gentle specular extension above 2.4 so 1000-nit peaks roll off smoothly around 0.85-0.90 without clipping
+            if (yContrast > 2.4) {
+                float over = yContrast - 2.4;
+                ySdr += 0.38 * (over / (1.4 + over));
             }
             ySdr = clamp(ySdr, 0.0, 1.0);
 
             // Proportional RGB scaling preserves exact chromaticity & edge transitions
-            vec3 rgbSdr = rgbScaled * (ySdr / max(y, 1e-5));
+            vec3 rgbSdr = rgbScaled * (ySdr / max(yScaled, 1e-5));
 
-            // Subtle +6% natural color vibrancy boost in linear Rec.709 space
+            // +10% natural color vibrancy boost in linear Rec.709 space
             float outLuma = dot(rgbSdr, LUMA_709);
-            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.06));
+            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.10));
 
             // Proportional primary soft-knee above 0.85 so saturated skies/flowers never clip per-channel
             float maxC = max(rgbSdr.r, max(rgbSdr.g, rgbSdr.b));

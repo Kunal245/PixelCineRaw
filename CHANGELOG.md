@@ -4,6 +4,15 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.1.5] — 2026-12-13
+
+### `BT.2408` `203-Nit` Diffuse White Scaling & Deep-Sky Highlight Compression (`HdrToSdrExporter.kt`)
+- **Calibrated `0.34` `BT.2408` Exposure & Deep-Sky Shoulder:**
+  - Scaled linear `Rec.709` light by `0.34` (instead of `0.50`) so `203-nit` sunlit skies and walls sit cleanly in the rich `0.55–0.72` mid-highlight zone rather than washing out toward `0.95`.
+  - Added a `pow(yScaled, 1.14)` shadow/midtone contrast anchor with a `smoothstep(0.0, 0.025, yScaled)` ink-black toe, followed by `yContrast / (1.0 + yContrast * 1.65)` + gentle specular extension (`1000-nit` peaks rolling off cleanly without clipping), proportional RGB scaling with `+10%` linear vibrancy, and `v3.1.4`'s halo-free per-pixel decoding (`COLOR_RANGE_LIMITED`, zero `LTM`).
+
+---
+
 ## [v3.1.4] — 2026-12-13
 
 ### Halo-Free Pure Per-Pixel `BT.2446` Global Tone-Mapping & Exact `PQ` Pedestal (`HdrToSdrExporter.kt`)
