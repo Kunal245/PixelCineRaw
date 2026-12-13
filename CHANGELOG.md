@@ -4,6 +4,18 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.1.0] — 2026-12-13
+
+### Anytime 1-Tap `IG SDR` (Instagram-Safe Cinema Rec.709 SDR Exporter) & In-App Playback Gallery
+- **Hardware-Accelerated `HDR10+ -> Cinema Rec.709 SDR` Transcoder (`HdrToSdrExporter.kt`):**
+  - Added `HdrToSdrExporter.kt` using `MediaExtractor` + `MediaCodec` hardware 10-bit HEVC decoder (`Surface` → `SurfaceTexture`) + OpenGL ES 3.0 `PQ / HLG → Linear Rec.2020 → Filmic Highlight-Roll-Off Shoulder → Rec.709 SDR` shader + `MediaCodec` 8-bit `H.264` High Profile (`35 Mbps` VBR, `BT.709` / `SDR_VIDEO` / `LIMITED` color tags) + `MediaMuxer` with lossless original audio track passthrough and preserved orientation metadata.
+  - Compresses `100..1000 nits` (`0.10..1.00` linear Rec.2020) smoothly into `0.78..1.00` `Rec.709` SDR with an anchored `0.000` black toe, hue-selective skin-tone protection, soft Rec.2020 → Rec.709 gamut compression, and triangular 8-bit IGN dither so skies and windows never clip on Instagram Stories.
+  - Saves `<OriginalName>_IG_SDR.mp4` into `/sdcard/Movies/PixelCineRaw` via `MediaStore` while keeping the `1000-nit HDR10+` / `HLG10` recording pipeline and original master clip 100% pure and untouched.
+- **In-App Clip Gallery & Video Playback Viewer (`PlaybackScreen.kt`, `CinemaViewModel.kt`, `CinemaScreen.kt`):**
+  - Wired the gallery thumbnail button (`LastClipGalleryButton`) to an in-app `PlaybackScreen` powered by `TextureView` + `MediaPlayer` with HDR/SDR window color-mode matching, seekbar transport, color profile telemetry badge (`HDR10+ PQ` / `HLG10` / `REC.709 SDR`), horizontal clip strip for browsing any clip in `Movies/PixelCineRaw`, and a 1-tap **`IG SDR`** export pill with `0%–100%` progress indicator, completion Toast, and instant `Intent.ACTION_SEND` share sheet.
+
+---
+
 ## [v3.0.2] — 2026-12-08
 
 ### Calibrated `-0.7 EV` Highlight-Safe Metering Bias & Deep Haze-Free Filmic Contrast

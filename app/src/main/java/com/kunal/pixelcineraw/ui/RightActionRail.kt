@@ -58,6 +58,7 @@ fun RightActionRail(
     onAeAfLockToggle: () -> Unit,
     onFlipCamera: () -> Unit = {},
     onToggleProDrawer: () -> Unit = {},
+    onGalleryClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -238,19 +239,21 @@ fun RightActionRail(
                 .background(CinemaElevated)
                 .border(0.75.dp, CinemaBorderActive, RoundedCornerShape(8.dp))
                 .clickable {
-                    if (clipUri != null) {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.parse(clipUri), "video/*")
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(intent)
-                        } catch (e: Exception) {
-                            android.util.Log.w("RightActionRail", "Failed to launch video viewer", e)
+                if (onGalleryClick != null) {
+                    onGalleryClick()
+                } else if (clipUri != null) {
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(Uri.parse(clipUri), "video/*")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
+                        context.startActivity(intent)
+                    } catch (e: Exception) {
+                        android.util.Log.w("RightActionRail", "Failed to launch video viewer", e)
                     }
-                },
+                }
+            },
             contentAlignment = Alignment.Center
         ) {
             if (clipThumbnail != null) {

@@ -354,7 +354,8 @@ private fun DeckParameterPill(
 fun LastClipGalleryButton(
     state: CinemaState,
     modifier: Modifier = Modifier,
-    size: Dp = 48.dp
+    size: Dp = 48.dp,
+    onClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val clipThumbnail = state.lastRecordedClipThumbnail
@@ -371,7 +372,9 @@ fun LastClipGalleryButton(
                 shape = RoundedCornerShape(14.dp)
             )
             .clickable {
-                if (clipUri != null) {
+                if (onClick != null) {
+                    onClick()
+                } else if (clipUri != null) {
                     try {
                         val intent = Intent(Intent.ACTION_VIEW).apply {
                             setDataAndType(Uri.parse(clipUri), "video/*")

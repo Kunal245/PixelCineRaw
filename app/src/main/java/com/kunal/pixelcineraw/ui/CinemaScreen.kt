@@ -59,10 +59,12 @@ fun CinemaScreen(
     var activeDial by remember { mutableStateOf(ActiveDial.NONE) }
     var isTopCapsuleExpanded by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var isPlaybackOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.isRecording) {
         if (state.isRecording) {
             isTopCapsuleExpanded = false
+            isPlaybackOpen = false
         }
     }
 
@@ -122,6 +124,15 @@ fun CinemaScreen(
     fun toggleDial(target: ActiveDial) {
         isTopCapsuleExpanded = false
         activeDial = if (activeDial == target) ActiveDial.NONE else target
+    }
+
+    if (isPlaybackOpen) {
+        PlaybackScreen(
+            viewModel = viewModel,
+            onClose = { isPlaybackOpen = false },
+            modifier = modifier.fillMaxSize()
+        )
+        return
     }
 
     BoxWithConstraints(
@@ -260,6 +271,13 @@ fun CinemaScreen(
                         LastClipGalleryButton(
                             state = state,
                             size = 48.dp,
+                            onClick = {
+                                if (!state.isRecording) {
+                                    activeDial = ActiveDial.NONE
+                                    isTopCapsuleExpanded = false
+                                    isPlaybackOpen = true
+                                }
+                            },
                             modifier = Modifier.align(Alignment.CenterStart)
                         )
 
@@ -500,7 +518,14 @@ fun CinemaScreen(
 
                         LastClipGalleryButton(
                             state = state,
-                            size = 46.dp
+                            size = 46.dp,
+                            onClick = {
+                                if (!state.isRecording) {
+                                    activeDial = ActiveDial.NONE
+                                    isTopCapsuleExpanded = false
+                                    isPlaybackOpen = true
+                                }
+                            }
                         )
                     }
                 }
