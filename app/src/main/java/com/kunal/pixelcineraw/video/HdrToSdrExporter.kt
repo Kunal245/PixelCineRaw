@@ -42,12 +42,13 @@ import kotlin.coroutines.resume
 /**
  * Hardware-accelerated HDR10+ / HLG10 -> Instagram-Safe Cinema Rec.709 SDR Exporter.
  *
- * Uses MediaExtractor + MediaCodec 10-bit hardware HEVC decoder -> SurfaceTexture ->
- * OpenGL ES 3.0 luminance-preserving ACES filmic HDR-to-SDR tone-mapping shader (PQ / HLG ->
- * Linear Rec.2020 [100 nits = 1.0] -> exact Rec.2020-to-Rec.709 matrix -> shadow toe +
- * ACES filmic S-curve -> +10% chroma vibrancy -> Rec.709 OETF + 8-bit IGN dither) ->
- * MediaCodec H.264/HEVC 8-bit BT.709 full-range encoder (35 Mbps VBR) + MediaMuxer with
- * lossless original audio track passthrough.
+ * Uses MediaExtractor + MediaCodec 10-bit hardware HEVC decoder configured with
+ * KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO (Android API 31+ hardware HDR-to-SDR
+ * tone-mapper on Pixel/Tensor) -> SurfaceTexture -> OpenGL ES 3.0 pass-through SDR blit (with
+ * fallback limited-range PQ 64/1023 black-pedestal normalization + Rec.2020-to-Rec.709 ACES
+ * filmic tone-mapper if a device ignores KEY_COLOR_TRANSFER_REQUEST) -> MediaCodec H.264/HEVC
+ * 8-bit BT.709 COLOR_RANGE_LIMITED encoder (35 Mbps VBR) + MediaMuxer with lossless original
+ * audio track passthrough.
  *
  * Never modifies the original HDR10+ / HLG10 master file.
  */
@@ -90,7 +91,8 @@ void main() {
 precision highp float;
 
 uniform samplerExternalOES sTexture;
-uniform int uInputMode; // 0 = SDR Rec.709, 1 = HLG10 BT.2020, 2 = HDR10+ PQ BT.2020
+uniform int uInputMode;      // 0 = SDR Rec.709 (or hardware COLOR_TRANSFER_SDR_VIDEO), 1 = HLG10 BT.2020, 2 = HDR10+ PQ BT.2020
+uniform int uIsLimitedRange; // 1 = limited-range 64..940/1023 input, 0 = full-range 0..1023 input
 in vec2 vTextureCoord;
 out vec4 fragColor;
 
@@ -124,26 +126,31 @@ float hlgInvOetfScalar(float ePrime) {
     }
 }
 
-// Decodes HLG10 to Linear Rec.2020 normalized to 100 nits = 1.0 (1,000 nits = 10.0)
+// Decodes HLG10 to Linear Rec.2020 normalized to BT.2408 reference diffuse white (203 nits = 1.0, 1000 nits = 4.926)
 vec3 decodeHlgToLinear2020(vec3 hlgRgb) {
+    vec3 src = (uIsLimitedRange == 1)
+        ? clamp((hlgRgb - 0.06256) / (0.9188 - 0.06256), 0.0, 1.0)
+        : clamp(hlgRgb, 0.0, 1.0);
     vec3 scene = vec3(
-        hlgInvOetfScalar(hlgRgb.r),
-        hlgInvOetfScalar(hlgRgb.g),
-        hlgInvOetfScalar(hlgRgb.b)
+        hlgInvOetfScalar(src.r),
+        hlgInvOetfScalar(src.g),
+        hlgInvOetfScalar(src.b)
     );
     float ys = max(dot(scene, LUMA_2020), 1e-6);
     scene *= pow(ys, 0.2); // 1000-nit system OOTF gamma 1.2 -> 1.0 = 1000 nits
-    return max(vec3(0.0), scene * 10.0); // Scale so 100 nits diffuse white = 1.0, 1000 nits = 10.0
+    return max(vec3(0.0), scene * (1000.0 / 203.0)); // BT.2408: 203 nits = 1.0, 1000 nits = 4.9261
 }
 
-// Decodes ST.2084 PQ to Linear Rec.2020 normalized to 100 nits = 1.0 (1,000 nits = 10.0)
+// Decodes ST.2084 PQ (normalizing limited-range 64/1023 pedestal when uIsLimitedRange == 1) to Linear Rec.2020 (203 nits = 1.0)
 vec3 decodePqToLinear2020(vec3 pqRgb) {
-    vec3 v = clamp(pqRgb, 0.0, 1.0);
+    vec3 v = (uIsLimitedRange == 1)
+        ? clamp((pqRgb - 0.06256) / (0.9188 - 0.06256), 0.0, 1.0)
+        : clamp(pqRgb, 0.0, 1.0);
     vec3 vm = pow(max(v, vec3(1e-10)), vec3(1.0 / PQ_M2));
     vec3 num = max(vm - vec3(PQ_C1), vec3(0.0));
     vec3 den = max(vec3(PQ_C2) - vec3(PQ_C3) * vm, vec3(1e-6));
     vec3 l = pow(num / den, vec3(1.0 / PQ_M1)); // 1.0 = 10,000 nits
-    return mix(vec3(0.0), l * 100.0, step(vec3(1e-6), v)); // nits / 100.0: 100 nits = 1.0, 1000 nits = 10.0
+    return mix(vec3(0.0), l * (10000.0 / 203.0), step(vec3(1e-6), v)); // BT.2408: 203 nits = 1.0, 1000 nits = 4.9261
 }
 
 // Interleaved Gradient Noise (IGN) for band-free 8-bit skies
@@ -181,30 +188,30 @@ void main() {
         // Step 2: Convert Wide-Gamut Rec.2020 to Rec.709 Linear Space & soft-clamp out-of-gamut negatives
         vec3 rgb709 = max(REC2020_TO_REC709 * rec2020, vec3(0.0));
 
-        // Step 3: Luminance-Preserving Shadow Toe + ACES Filmic SDR S-Curve (never per-channel)
+        // Step 3: Luminance-Preserving Shadow Toe + BT.2408 Filmic SDR S-Curve (never per-channel)
         float yLuma = dot(rgb709, LUMA_709);
         float yPeak = max(rgb709.r, max(rgb709.g, rgb709.b));
-        float y = 0.65 * yLuma + 0.35 * yPeak;
+        float y = 0.70 * yLuma + 0.30 * yPeak;
 
         if (y <= 1e-5) {
             outSdr = vec3(0.0);
         } else {
-            // Crisp shadow toe (0.0..0.035) anchors black clothing/shadows to 0.000 ink black
-            float shadowToe = mix(0.28, 1.0, smoothstep(0.0, 0.035, y));
+            // Crisp shadow toe (0.0..0.04 in BT.2408 units) anchors black clothing/shadows to 0.000 ink black
+            float shadowToe = mix(0.25, 1.0, smoothstep(0.0, 0.04, y));
             float yToe = y * shadowToe;
 
-            // ACES-inspired filmic SDR S-curve tuned for 100-nit = 1.0 reference white:
-            //   - Deep shadows stay rich and ink-black
-            //   - Diffuse midtones stay bright and punchy
-            //   - 1.0..10.0 HDR highlights roll off smoothly into 0.80..1.00 without clipping
-            float ySdr = (yToe * (2.51 * yToe + 0.03)) / (yToe * (2.43 * yToe + 0.59) + 0.14);
+            // Calibrated filmic SDR S-curve for BT.2408 (203 nits = 1.0, 1000 nits = 4.926):
+            //   - 1-4 nit blacks anchor cleanly to deep ink black
+            //   - 40-100 nit foliage/skin retains exact master brightness and contrast
+            //   - 200-1000 nit sky & highlights compress smoothly into 0.65..1.00 without clipping
+            float ySdr = (yToe * (1.35 * yToe + 0.02)) / (yToe * (1.15 * yToe + 0.92) + 0.05);
             ySdr = clamp(ySdr, 0.0, 1.0);
 
             vec3 rgbSdr = rgb709 * (ySdr / max(y, 1e-5));
 
-            // Subtle +10% chroma vibrancy boost in linear Rec.709 space
+            // Preserve natural master color with a micro +2% vibrancy touch
             float outLuma = dot(rgbSdr, LUMA_709);
-            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.10));
+            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.02));
 
             // Proportional primary soft-knee above 0.85 so vibrant reds/greens never clip per-channel
             float maxC = max(rgbSdr.r, max(rgbSdr.g, rgbSdr.b));
@@ -218,15 +225,9 @@ void main() {
             outSdr = encodeRec709Oetf(rgbSdr);
         }
     } else {
-        // Already Rec.709 SDR: apply gentle highlight shoulder safety roll-off above 0.80
-        vec3 lin709 = pow(max(src, vec3(0.0)), vec3(2.2));
-        float y = dot(lin709, LUMA_709);
-        if (y > 0.65) {
-            float over = y - 0.65;
-            float rolled = 0.65 + (0.35 * over) / (0.35 + over * 0.45);
-            lin709 = clamp(lin709 * (rolled / max(y, 1e-5)), 0.0, 1.0);
-        }
-        outSdr = encodeRec709Oetf(lin709);
+        // Hardware COLOR_TRANSFER_SDR_VIDEO active (or already Rec.709 SDR):
+        // Clean pass-through blit preserving native Tensor HDR->SDR contrast, blacks, and highlights.
+        outSdr = clamp(src, 0.0, 1.0);
     }
 
     outSdr = applyTriangularDither8Bit(outSdr, gl_FragCoord.xy);
@@ -480,6 +481,7 @@ void main() {
             val uStMatLoc = GLES30.glGetUniformLocation(programId, "uSTMatrix")
             val sTexLoc = GLES30.glGetUniformLocation(programId, "sTexture")
             val uInputModeLoc = GLES30.glGetUniformLocation(programId, "uInputMode")
+            val uIsLimitedRangeLoc = GLES30.glGetUniformLocation(programId, "uIsLimitedRange")
 
             val frameLock = ReentrantLock()
             val frameCondition = frameLock.newCondition()
@@ -498,14 +500,29 @@ void main() {
             }
             decoderSurface = Surface(surfaceTexture)
 
-            // Prevent decoder from applying internal rotation transform when MediaMuxer preserves orientationHint
+            // Prevent decoder from applying internal rotation transform when MediaMuxer preserves orientationHint,
+            // and request Android's native hardware HDR-to-SDR tone-mapper (API 31+).
             val decoderFormat = MediaFormat(videoFmt).apply {
                 setInteger(MediaFormat.KEY_ROTATION, 0)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
             decoder = MediaCodec.createDecoderByType(videoMime).apply {
                 configure(decoderFormat, decoderSurface, null, 0)
                 start()
             }
+            var decoderOutputTransfer = runCatching {
+                val outFmt = decoder.outputFormat
+                if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                } else -1
+            }.getOrDefault(-1)
+            var decoderOutputRange = runCatching {
+                val outFmt = decoder.outputFormat
+                if (outFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                    outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE)
+                } else -1
+            }.getOrDefault(-1)
+            Log.i(TAG, "Configured decoder with COLOR_TRANSFER_SDR_VIDEO request; initial outTransfer=$decoderOutputTransfer, outRange=$decoderOutputRange")
             encoder.start()
 
             // Transcode state
@@ -537,6 +554,7 @@ void main() {
             var lastEncodedPtsNs = -1L
             var lastVideoPtsUs: Long
             var resolvedInputMode = initialInputMode
+            var resolvedLimitedRange = 0
             var loggedDataSpace = false
             var lastReportedProgress = 0f
 
@@ -641,10 +659,18 @@ void main() {
                     }
                 }
 
-                // 2. Pull decoded frames from decoder -> SurfaceTexture -> GLSL tone-mapper -> encoder
+                // 2. Pull decoded frames from decoder -> SurfaceTexture -> GLSL shader -> encoder
                 if (!decoderOutputDone) {
                     val outIdx = decoder.dequeueOutputBuffer(decInfo, CODEC_TIMEOUT_US)
-                    if (outIdx >= 0) {
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = decoder.outputFormat
+                        decoderOutputTransfer = if (fmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                            fmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                        } else -1
+                        val outStd = if (fmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) fmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) else -1
+                        decoderOutputRange = if (fmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) fmt.getInteger(MediaFormat.KEY_COLOR_RANGE) else -1
+                        Log.i(TAG, "Decoder output format changed: std=$outStd, xfer=$decoderOutputTransfer, range=$decoderOutputRange")
+                    } else if (outIdx >= 0) {
                         val doRender = decInfo.size != 0
                         val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
@@ -677,7 +703,14 @@ void main() {
                             surfaceTexture.getTransformMatrix(stMatrix)
 
                             if (!loggedDataSpace) {
-                                resolvedInputMode = resolveInputModeFromDataSpace(surfaceTexture.dataSpace, initialInputMode)
+                                val (mode, isLim) = resolveInputModeAndRange(
+                                    ds = surfaceTexture.dataSpace,
+                                    decoderOutputTransfer = decoderOutputTransfer,
+                                    decoderOutputRange = decoderOutputRange,
+                                    fallbackMode = initialInputMode
+                                )
+                                resolvedInputMode = mode
+                                resolvedLimitedRange = isLim
                                 loggedDataSpace = true
                             }
 
@@ -690,6 +723,7 @@ void main() {
                             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
                             if (sTexLoc >= 0) GLES30.glUniform1i(sTexLoc, 0)
                             if (uInputModeLoc >= 0) GLES30.glUniform1i(uInputModeLoc, resolvedInputMode)
+                            if (uIsLimitedRangeLoc >= 0) GLES30.glUniform1i(uIsLimitedRangeLoc, resolvedLimitedRange)
                             if (uStMatLoc >= 0) GLES30.glUniformMatrix4fv(uStMatLoc, 1, false, stMatrix, 0)
 
                             GLES30.glEnableVertexAttribArray(aPosLoc)
@@ -804,15 +838,38 @@ void main() {
     }
 
     @SuppressLint("WrongConstant")
-    private fun resolveInputModeFromDataSpace(ds: Int, fallbackMode: Int): Int {
-        val xfer = DataSpace.getTransfer(ds)
-        val resolved = when (xfer) {
-            DataSpace.TRANSFER_ST2084 -> 2
-            DataSpace.TRANSFER_HLG -> 1
+    private fun resolveInputModeAndRange(
+        ds: Int,
+        decoderOutputTransfer: Int,
+        decoderOutputRange: Int,
+        fallbackMode: Int
+    ): Pair<Int, Int> {
+        val dsXfer = DataSpace.getTransfer(ds)
+        val dsStd = DataSpace.getStandard(ds)
+        val dsRange = DataSpace.getRange(ds)
+        val hardwareSdrFromDecoder = decoderOutputTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+        val hardwareSdrFromDataSpace = dsXfer == DataSpace.TRANSFER_SRGB ||
+            dsXfer == DataSpace.TRANSFER_SMPTE_170M ||
+            dsXfer == DataSpace.TRANSFER_GAMMA2_2 ||
+            dsXfer == DataSpace.TRANSFER_GAMMA2_6 ||
+            dsXfer == DataSpace.TRANSFER_GAMMA2_8
+        val resolvedMode = when {
+            hardwareSdrFromDecoder || hardwareSdrFromDataSpace -> 0
+            dsXfer == DataSpace.TRANSFER_ST2084 -> 2
+            dsXfer == DataSpace.TRANSFER_HLG -> 1
             else -> fallbackMode
         }
-        Log.i(TAG, "Decoded SurfaceTexture dataSpace=0x${Integer.toHexString(ds)} (xfer=$xfer) -> uInputMode=$resolved")
-        return resolved
+        val isLimited = when {
+            dsRange == DataSpace.RANGE_LIMITED -> 1
+            dsRange == DataSpace.RANGE_FULL -> 0
+            decoderOutputRange == MediaFormat.COLOR_RANGE_LIMITED -> 1
+            else -> 0
+        }
+        Log.i(
+            TAG,
+            "Resolved GL inputMode=$resolvedMode, limitedRange=$isLimited (decoderXfer=$decoderOutputTransfer, decoderRange=$decoderOutputRange, ds=0x${Integer.toHexString(ds)} std=$dsStd xfer=$dsXfer range=$dsRange, hwSdr=$hardwareSdrFromDecoder/$hardwareSdrFromDataSpace)"
+        )
+        return resolvedMode to isLimited
     }
 
     private data class VerifiedTrackInfo(
@@ -859,7 +916,7 @@ void main() {
 
     private fun configureSdrEncoder(width: Int, height: Int, fps: Int): Pair<MediaCodec, Int> {
         val mimeCandidates = listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
-        val rangeCandidates = listOf(MediaFormat.COLOR_RANGE_FULL, MediaFormat.COLOR_RANGE_LIMITED)
+        val rangeCandidates = listOf(MediaFormat.COLOR_RANGE_LIMITED)
         val bitrateModeCandidates = listOf<Int?>(
             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
             null,

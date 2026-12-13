@@ -4,6 +4,17 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.1.3] — 2026-12-13
+
+### Hardware `COLOR_TRANSFER_SDR_VIDEO` Tone-Mapping & PQ Limited-Range Black Pedestal Fix (`HdrToSdrExporter.kt`)
+- **Native Hardware HDR-to-SDR Tone-Mapping on Pixel/Tensor (`KEY_COLOR_TRANSFER_REQUEST`):**
+  - Configured the `MediaCodec` 10-bit HEVC decoder with `MediaFormat.KEY_COLOR_TRANSFER_REQUEST = MediaFormat.COLOR_TRANSFER_SDR_VIDEO` (API 31+), activating hardware `HDR10+ PQ / HLG Rec.2020 -> Rec.709 SDR` tone-mapping onto `SurfaceTexture` with a clean OpenGL ES 3.0 pass-through blit when reported by the decoder/DataSpace.
+  - Added automatic `DataSpace.getRange()`-aware fallback tone-mapping when a device leaves `ST.2084` / `HLG` active: normalizes `64/1023` (`0.06256..0.9188`) pedestal only on `RANGE_LIMITED` streams (preserving true `0.0..1.0` range on `RANGE_FULL` streams), decodes to ITU-R `BT.2408` (`203 nits = 1.0`), and applies an ink-black shadow toe + calibrated filmic SDR S-curve.
+- **Exact `COLOR_RANGE_LIMITED` Encoder Alignment:**
+  - Standardized the 8-bit `H.264/HEVC` SDR encoder (`35 Mbps`, `COLOR_STANDARD_BT709`, `COLOR_TRANSFER_SDR_VIDEO`) on `MediaFormat.COLOR_RANGE_LIMITED` to match Android EGL `Surface` → hardware YUV range conversion cleanly, eliminating `v3.1.2` full/limited range washout.
+
+---
+
 ## [v3.1.2] — 2026-12-13
 
 ### Deep Ink Blacks (`COLOR_RANGE_FULL`), Shadow Toe & Punchy ACES Filmic S-Curve (`HdrToSdrExporter.kt`)
