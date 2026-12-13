@@ -43,10 +43,10 @@ import kotlin.coroutines.resume
  * Hardware-accelerated HDR10+ / HLG10 -> Instagram-Safe Cinema Rec.709 SDR Exporter.
  *
  * Uses MediaExtractor + MediaCodec 10-bit hardware HEVC decoder -> SurfaceTexture ->
- * OpenGL ES 3.0 luminance-preserving HDR-to-SDR tone-mapping shader (PQ / HLG -> Linear
- * Rec.2020 [100 nits = 1.0] -> exact Rec.2020-to-Rec.709 matrix -> BT.2390 / Reinhard-Extended
- * luminance roll-off -> Rec.709 OETF + 8-bit IGN dither) ->
- * MediaCodec H.264/HEVC 8-bit BT.709 encoder (35 Mbps VBR) + MediaMuxer with
+ * OpenGL ES 3.0 luminance-preserving ACES filmic HDR-to-SDR tone-mapping shader (PQ / HLG ->
+ * Linear Rec.2020 [100 nits = 1.0] -> exact Rec.2020-to-Rec.709 matrix -> shadow toe +
+ * ACES filmic S-curve -> +10% chroma vibrancy -> Rec.709 OETF + 8-bit IGN dither) ->
+ * MediaCodec H.264/HEVC 8-bit BT.709 full-range encoder (35 Mbps VBR) + MediaMuxer with
  * lossless original audio track passthrough.
  *
  * Never modifies the original HDR10+ / HLG10 master file.
@@ -181,7 +181,7 @@ void main() {
         // Step 2: Convert Wide-Gamut Rec.2020 to Rec.709 Linear Space & soft-clamp out-of-gamut negatives
         vec3 rgb709 = max(REC2020_TO_REC709 * rec2020, vec3(0.0));
 
-        // Step 3: Luminance-Preserving Cinema Highlight Roll-Off (Reinhard-Extended on Y, never per-channel)
+        // Step 3: Luminance-Preserving Shadow Toe + ACES Filmic SDR S-Curve (never per-channel)
         float yLuma = dot(rgb709, LUMA_709);
         float yPeak = max(rgb709.r, max(rgb709.g, rgb709.b));
         float y = 0.65 * yLuma + 0.35 * yPeak;
@@ -189,11 +189,24 @@ void main() {
         if (y <= 1e-5) {
             outSdr = vec3(0.0);
         } else {
-            // Maps [0.0 .. 10.0] (0..1000 nits) smoothly into [0.0 .. 1.0] (L_white = 10.0 -> L_white^2 = 100.0)
-            float ySdr = y * (1.0 + y / 100.0) / (1.0 + y);
+            // Crisp shadow toe (0.0..0.035) anchors black clothing/shadows to 0.000 ink black
+            float shadowToe = mix(0.28, 1.0, smoothstep(0.0, 0.035, y));
+            float yToe = y * shadowToe;
+
+            // ACES-inspired filmic SDR S-curve tuned for 100-nit = 1.0 reference white:
+            //   - Deep shadows stay rich and ink-black
+            //   - Diffuse midtones stay bright and punchy
+            //   - 1.0..10.0 HDR highlights roll off smoothly into 0.80..1.00 without clipping
+            float ySdr = (yToe * (2.51 * yToe + 0.03)) / (yToe * (2.43 * yToe + 0.59) + 0.14);
+            ySdr = clamp(ySdr, 0.0, 1.0);
+
             vec3 rgbSdr = rgb709 * (ySdr / max(y, 1e-5));
 
-            // Proportional primary soft-knee above 0.85 so saturated sunlit reds/greens never clip per-channel
+            // Subtle +10% chroma vibrancy boost in linear Rec.709 space
+            float outLuma = dot(rgbSdr, LUMA_709);
+            rgbSdr = max(vec3(0.0), mix(vec3(outLuma), rgbSdr, 1.10));
+
+            // Proportional primary soft-knee above 0.85 so vibrant reds/greens never clip per-channel
             float maxC = max(rgbSdr.r, max(rgbSdr.g, rgbSdr.b));
             if (maxC > 0.85) {
                 float over = maxC - 0.85;
@@ -405,7 +418,8 @@ void main() {
             muxer = activeMuxer
 
             // Configure 8-bit Rec.709 SDR hardware encoder (H.264 High Profile @ 35 Mbps first, HEVC fallback)
-            encoder = configureSdrEncoder(encWidth, encHeight, fps)
+            val (configuredEncoder, configuredColorRange) = configureSdrEncoder(encWidth, encHeight, fps)
+            encoder = configuredEncoder
             encoderInputSurface = encoder.createInputSurface()
 
             // Set up EGL & OpenGL ES 3.0 shader bound to encoderInputSurface
@@ -508,7 +522,7 @@ void main() {
             var muxerStarted = false
             var outColorStandard = MediaFormat.COLOR_STANDARD_BT709
             var outColorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-            var outColorRange = MediaFormat.COLOR_RANGE_LIMITED
+            var outColorRange = configuredColorRange
 
             var audioDone = audioExtractor == null
             val audioMaxSampleSize = if (srcAudioFormat != null && srcAudioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
@@ -571,11 +585,7 @@ void main() {
                         val outFmt = encoder.outputFormat
                         outFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                         outFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                        if (!outFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
-                            outFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                        } else {
-                            outFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                        }
+                        outFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, configuredColorRange)
                         outColorStandard = outFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD)
                         outColorTransfer = outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
                         outColorRange = outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE)
@@ -847,8 +857,9 @@ void main() {
         }
     }
 
-    private fun configureSdrEncoder(width: Int, height: Int, fps: Int): MediaCodec {
+    private fun configureSdrEncoder(width: Int, height: Int, fps: Int): Pair<MediaCodec, Int> {
         val mimeCandidates = listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
+        val rangeCandidates = listOf(MediaFormat.COLOR_RANGE_FULL, MediaFormat.COLOR_RANGE_LIMITED)
         val bitrateModeCandidates = listOf<Int?>(
             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
             null,
@@ -863,32 +874,34 @@ void main() {
                 listOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null)
             }
             for (prof in profileCandidates) {
-                for (bitrateMode in bitrateModeCandidates) {
-                    var codec: MediaCodec? = null
-                    try {
-                        val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                            setInteger(MediaFormat.KEY_BIT_RATE, TARGET_BITRATE_BPS)
-                            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                            if (bitrateMode != null) {
-                                setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+                for (colorRange in rangeCandidates) {
+                    for (bitrateMode in bitrateModeCandidates) {
+                        var codec: MediaCodec? = null
+                        try {
+                            val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                                setInteger(MediaFormat.KEY_BIT_RATE, TARGET_BITRATE_BPS)
+                                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                                setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
+                                if (bitrateMode != null) {
+                                    setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+                                }
+                                if (prof != null) {
+                                    setInteger(MediaFormat.KEY_PROFILE, prof)
+                                }
                             }
-                            if (prof != null) {
-                                setInteger(MediaFormat.KEY_PROFILE, prof)
-                            }
+                            codec = MediaCodec.createEncoderByType(mime)
+                            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            Log.i(TAG, "Configured SDR encoder: mime=$mime, ${width}x${height}@${fps}fps, 35Mbps, prof=$prof, range=$colorRange, mode=$bitrateMode")
+                            return codec to colorRange
+                        } catch (e: Exception) {
+                            lastError = e
+                            try { codec?.release() } catch (_: Exception) {}
                         }
-                        codec = MediaCodec.createEncoderByType(mime)
-                        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        Log.i(TAG, "Configured SDR encoder: mime=$mime, ${width}x${height}@${fps}fps, 35Mbps, prof=$prof, mode=$bitrateMode")
-                        return codec
-                    } catch (e: Exception) {
-                        lastError = e
-                        try { codec?.release() } catch (_: Exception) {}
                     }
                 }
             }

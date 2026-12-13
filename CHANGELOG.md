@@ -4,6 +4,16 @@ All notable changes to **PixelCineRaw** are documented in this file.
 
 ---
 
+## [v3.1.2] — 2026-12-13
+
+### Deep Ink Blacks (`COLOR_RANGE_FULL`), Shadow Toe & Punchy ACES Filmic S-Curve (`HdrToSdrExporter.kt`)
+- **Fixed Lifted Gray Blacks & Flat Contrast in `IG SDR` Exports:**
+  - Configured the hardware `H.264` SDR encoder and `MediaMuxer` with `MediaFormat.KEY_COLOR_RANGE = MediaFormat.COLOR_RANGE_FULL` (matching full-range `0.0..1.0` OpenGL ES output so `0` black is never lifted to `16/255` gray).
+  - Added a crisp shadow toe (`mix(0.28, 1.0, smoothstep(0.0, 0.035, y))`) so dark clothing and shadows anchor cleanly to `0.000` ink black.
+  - Upgraded the luminance tone-mapper to an ACES-inspired filmic SDR S-curve (`(y * (2.51 * y + 0.03)) / (y * (2.43 * y + 0.59) + 0.14)` for `100-nit = 1.0` reference white) with `+10%` chroma vibrancy boost and proportional primary soft-knee above `0.85`.
+
+---
+
 ## [v3.1.1] — 2026-12-13
 
 ### Luminance-Preserving `PQ/HLG -> Rec.2020 -> Rec.709` Tone Mapping (`HdrToSdrExporter.kt`)
